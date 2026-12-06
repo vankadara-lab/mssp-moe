@@ -63,14 +63,19 @@ def _compute_router_weights(router_logits, M, args):
     M_base = args.M_base if hasattr(args, 'M_base') else 8
     if args.topk > 0:
         topk_vals, topk_idx = torch.topk(router_logits, args.topk, dim=-1)
+        # Same denominator as MoEModel's top-k forward (1/K with use_topk_aggregation_norm)
+        if getattr(args, 'use_topk_aggregation_norm', False):
+            denom = float(args.topk)
+        else:
+            denom = (M / M_base) ** args.router_fn_scale_alpha
         if args.router_fn == 'softmax':
             router_weights_topk = F.softmax(topk_vals, dim=-1)
         elif args.router_fn == 'sigmoid':
-            router_weights_topk = torch.sigmoid(topk_vals) / (M / M_base) ** args.router_fn_scale_alpha
+            router_weights_topk = torch.sigmoid(topk_vals) / denom
             if args.sigmoid_norm:
                 router_weights_topk = router_weights_topk / (router_weights_topk.sum(dim=-1, keepdim=True) + 1e-10)
         elif args.router_fn == 'linear':
-            router_weights_topk = topk_vals / (M / M_base) ** args.router_fn_scale_alpha
+            router_weights_topk = topk_vals / denom
         router_weights = torch.zeros_like(router_logits)
         router_weights.scatter_(-1, topk_idx, router_weights_topk)
     else:
@@ -83,6 +88,45 @@ def _compute_router_weights(router_logits, M, args):
         elif args.router_fn == 'linear':
             router_weights = router_logits / (M / M_base) ** args.router_fn_scale_alpha
     return router_weights
+
+
+def _compute_topk_active_mask(model, X, args):
+    """Compute per-sample top-K active-expert mask.
+
+    Returns (mask, K) where mask[b, m] = 1 if expert m is in top-K for sample b,
+    else 0. Returns (None, None) if not in top-K routing mode (args.topk <= 0 or
+    args.topk >= M). Uses current model's router to determine active experts.
+    """
+    topk = getattr(args, 'topk', 0) or 0
+    if topk <= 0 or topk >= model.M:
+        return None, None
+    with torch.no_grad():
+        h = X @ (model.input_scale * model.w_in)
+        h1 = model.apply_nonlin(h)
+        router_logits = h1 @ (model.router_scale * model.w_router)
+        _, topk_idx = torch.topk(router_logits, topk, dim=-1)  # [batch, K]
+        mask = torch.zeros(X.shape[0], model.M, device=X.device, dtype=router_logits.dtype)
+        mask.scatter_(1, topk_idx, 1.0)
+    return mask, topk
+
+
+def _masked_rms(update_tensor, mask, K, extra_dim=None):
+    """RMS of update_tensor over the K-active per-sample entries.
+
+    update_tensor shape [batch, M, ...] and mask shape [batch, M]. When extra_dim
+    is not None, the extra_dim is the trailing size (e.g. N_expert or N). The
+    denominator is batch * K * extra_dim so RMS is over active-per-sample only.
+    If mask is None, falls back to plain mean over the full tensor.
+    """
+    if mask is None:
+        return float(torch.sqrt(torch.mean(update_tensor**2)).cpu())
+    if extra_dim is None:
+        extra_dim = 1
+    batch = update_tensor.shape[0]
+    denom = batch * K * extra_dim
+    sq = update_tensor**2
+    masked = sq * mask.unsqueeze(-1) if sq.ndim == 3 else sq * mask
+    return float(torch.sqrt(masked.sum() / denom).cpu())
 
 
 def compute_stats(model, X, y, args, t, prev_stats=None, model_init=None):
@@ -280,12 +324,16 @@ def compute_effective_updates(model, model_prev, X, args, model_init=None):
     quantity for verifying μP feature-learning scaling (should be O(1) in width).
     """
     updates = {'raw': {}, 'normalized': {}}
-    
+
     with torch.no_grad():
         # Input layer activations
         h = X @ (model.input_scale * model.w_in)
         h1 = model.apply_nonlin(h)
-        
+
+        # Per-sample top-K active-expert mask (None if soft routing)
+        active_mask, K = _compute_topk_active_mask(model, X, args)  # mask [batch, M]
+        batch_size = X.shape[0]
+
         # W_in update: includes input_scale in forward pass
         dW_in = model.w_in - model_prev.w_in
         update_in = (model.input_scale * dW_in).T @ X.T
@@ -293,41 +341,60 @@ def compute_effective_updates(model, model_prev, X, args, model_init=None):
         X_rms = torch.sqrt(torch.mean(X**2, dim=1, keepdim=True)) + 1e-12
         update_in_norm = (model.input_scale * dW_in).T @ (X / X_rms).T
         updates['normalized']['W_in'] = float(torch.sqrt(torch.mean(update_in_norm**2)).cpu())
-        
+
         # Router update: includes router_scale in forward pass
         dQ = model.w_router - model_prev.w_router
-        update_Q = (model.router_scale * dQ).T @ h1.T
-        updates['raw']['Q'] = float(torch.sqrt(torch.mean(update_Q**2)).cpu())
+        update_Q = (model.router_scale * dQ).T @ h1.T  # [M, batch]
         h1_rms = torch.sqrt(torch.mean(h1**2, dim=1, keepdim=True)) + 1e-12
-        update_Q_norm = (model.router_scale * dQ).T @ (h1 / h1_rms).T
-        updates['normalized']['Q'] = float(torch.sqrt(torch.mean(update_Q_norm**2)).cpu())
-        
+        update_Q_norm = (model.router_scale * dQ).T @ (h1 / h1_rms).T  # [M, batch]
+        if active_mask is not None:
+            mask_mb = active_mask.T  # [M, batch]
+            denom_Q = batch_size * K
+            updates['raw']['Q'] = float(torch.sqrt((update_Q**2 * mask_mb).sum() / denom_Q).cpu())
+            updates['normalized']['Q'] = float(torch.sqrt((update_Q_norm**2 * mask_mb).sum() / denom_Q).cpu())
+        else:
+            updates['raw']['Q'] = float(torch.sqrt(torch.mean(update_Q**2)).cpu())
+            updates['normalized']['Q'] = float(torch.sqrt(torch.mean(update_Q_norm**2)).cpu())
+
         # Expert updates - use efficient batched matmul with weight differences
         dW1_all = model.w_expert1 - model_prev.w_expert1  # [M, N, N_expert]
         update_exp1 = torch.stack([h1 @ (dW1_all.mul(model.expert1_scale)[m]) for m in range(dW1_all.shape[0])], dim=1)  # [batch, M, N_expert]
-        update_exp1_list = torch.mean(update_exp1**2, dim=(0, 2))  # [M]
-        
+
         h1_rms = torch.sqrt(torch.mean(h1**2, dim=1, keepdim=True)) + 1e-12
         update_exp1_norm = torch.stack([(h1 / h1_rms) @ (dW1_all.mul(model.expert1_scale)[m]) for m in range(dW1_all.shape[0])], dim=1)
-        update_exp1_norm_list = torch.mean(update_exp1_norm**2, dim=(0, 2))
-        updates['raw']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_list)).cpu())
-        updates['normalized']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_norm_list)).cpu())
-        
+        if active_mask is not None:
+            N_expert1 = update_exp1.shape[2]
+            denom_e1 = batch_size * K * N_expert1
+            mask_bm1 = active_mask.unsqueeze(-1)  # [batch, M, 1]
+            updates['raw']['W_exp1'] = float(torch.sqrt((update_exp1**2 * mask_bm1).sum() / denom_e1).cpu())
+            updates['normalized']['W_exp1'] = float(torch.sqrt((update_exp1_norm**2 * mask_bm1).sum() / denom_e1).cpu())
+        else:
+            update_exp1_list = torch.mean(update_exp1**2, dim=(0, 2))
+            update_exp1_norm_list = torch.mean(update_exp1_norm**2, dim=(0, 2))
+            updates['raw']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_list)).cpu())
+            updates['normalized']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_norm_list)).cpu())
+
         # Second expert layer
         dW2_all = model.w_expert2 - model_prev.w_expert2  # [M, N_expert, N]
         # Compute first expert layer output: [batch, N] -> [batch, M, N_expert]
         e1_all = torch.stack([h1 @ (model.w_expert1.mul(model.expert1_scale)[m]) for m in range(model.w_expert1.shape[0])], dim=1)
         e1_all = model.apply_expert_nonlin(e1_all)  # [batch, M, N_expert]
         e1_all = e1_all.contiguous()
-        
+
         update_exp2 = torch.stack([e1_all[:, m, :] @ (dW2_all.mul(model.expert2_scale)[m]) for m in range(dW2_all.shape[0])], dim=1)  # [batch, M, N]
-        update_exp2_list = torch.mean(update_exp2**2, dim=(0, 2))  # [M]
-        
+
         e1_rms = torch.sqrt(torch.mean(e1_all**2, dim=2, keepdim=True)) + 1e-12
         update_exp2_norm = torch.stack([(e1_all / e1_rms)[:, m, :] @ (dW2_all.mul(model.expert2_scale)[m]) for m in range(dW2_all.shape[0])], dim=1)
-        update_exp2_norm_list = torch.mean(update_exp2_norm**2, dim=(0, 2))
-        updates['raw']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_list)).cpu())
-        updates['normalized']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_norm_list)).cpu())
+        if active_mask is not None:
+            N_out2 = update_exp2.shape[2]
+            denom_e2 = batch_size * K * N_out2
+            updates['raw']['W_exp2'] = float(torch.sqrt((update_exp2**2 * mask_bm1).sum() / denom_e2).cpu())
+            updates['normalized']['W_exp2'] = float(torch.sqrt((update_exp2_norm**2 * mask_bm1).sum() / denom_e2).cpu())
+        else:
+            update_exp2_list = torch.mean(update_exp2**2, dim=(0, 2))
+            update_exp2_norm_list = torch.mean(update_exp2_norm**2, dim=(0, 2))
+            updates['raw']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_list)).cpu())
+            updates['normalized']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_norm_list)).cpu())
         
         # Output layer: need combined expert output
         # Compute router weights and expert outputs
@@ -370,12 +437,16 @@ def compute_total_effective_updates_per_layer(model_init, model_curr, X, args):
     total displacement from initialisation, used for the coordinate-check RCC plots.
     """
     updates = {'raw': {}, 'normalized': {}}
-    
+
     with torch.no_grad():
         # Input layer activations
         h = X @ (model_curr.input_scale * model_curr.w_in)
         h1 = model_curr.apply_nonlin(h)
-        
+
+        # Per-sample top-K active-expert mask (None if soft routing)
+        active_mask, K = _compute_topk_active_mask(model_curr, X, args)  # mask [batch, M]
+        batch_size = X.shape[0]
+
         # W_in update: includes input_scale in forward pass
         dW_in = model_curr.w_in - model_init.w_in
         update_in = (model_curr.input_scale * dW_in).T @ X.T
@@ -383,41 +454,60 @@ def compute_total_effective_updates_per_layer(model_init, model_curr, X, args):
         X_rms = torch.sqrt(torch.mean(X**2, dim=1, keepdim=True)) + 1e-12
         update_in_norm = (model_curr.input_scale * dW_in).T @ (X / X_rms).T
         updates['normalized']['W_in'] = float(torch.sqrt(torch.mean(update_in_norm**2)).cpu())
-        
+
         # Router update: includes router_scale in forward pass
         dQ = model_curr.w_router - model_init.w_router
-        update_Q = (model_curr.router_scale * dQ).T @ h1.T
-        updates['raw']['Q'] = float(torch.sqrt(torch.mean(update_Q**2)).cpu())
+        update_Q = (model_curr.router_scale * dQ).T @ h1.T  # [M, batch]
         h1_rms = torch.sqrt(torch.mean(h1**2, dim=1, keepdim=True)) + 1e-12
-        update_Q_norm = (model_curr.router_scale * dQ).T @ (h1 / h1_rms).T
-        updates['normalized']['Q'] = float(torch.sqrt(torch.mean(update_Q_norm**2)).cpu())
-        
+        update_Q_norm = (model_curr.router_scale * dQ).T @ (h1 / h1_rms).T  # [M, batch]
+        if active_mask is not None:
+            mask_mb = active_mask.T  # [M, batch]
+            denom_Q = batch_size * K
+            updates['raw']['Q'] = float(torch.sqrt((update_Q**2 * mask_mb).sum() / denom_Q).cpu())
+            updates['normalized']['Q'] = float(torch.sqrt((update_Q_norm**2 * mask_mb).sum() / denom_Q).cpu())
+        else:
+            updates['raw']['Q'] = float(torch.sqrt(torch.mean(update_Q**2)).cpu())
+            updates['normalized']['Q'] = float(torch.sqrt(torch.mean(update_Q_norm**2)).cpu())
+
         # Expert updates - use efficient batched matmul with weight differences
         dW1_all = model_curr.w_expert1 - model_init.w_expert1  # [M, N, N_expert]
         update_exp1 = torch.stack([h1 @ (dW1_all.mul(model_curr.expert1_scale)[m]) for m in range(dW1_all.shape[0])], dim=1)  # [batch, M, N_expert]
-        update_exp1_list = torch.mean(update_exp1**2, dim=(0, 2))  # [M]
-        
+
         h1_rms = torch.sqrt(torch.mean(h1**2, dim=1, keepdim=True)) + 1e-12
         update_exp1_norm = torch.stack([(h1 / h1_rms) @ (dW1_all.mul(model_curr.expert1_scale)[m]) for m in range(dW1_all.shape[0])], dim=1)
-        update_exp1_norm_list = torch.mean(update_exp1_norm**2, dim=(0, 2))
-        updates['raw']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_list)).cpu())
-        updates['normalized']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_norm_list)).cpu())
-        
+        if active_mask is not None:
+            N_expert1 = update_exp1.shape[2]
+            denom_e1 = batch_size * K * N_expert1
+            mask_bm1 = active_mask.unsqueeze(-1)  # [batch, M, 1]
+            updates['raw']['W_exp1'] = float(torch.sqrt((update_exp1**2 * mask_bm1).sum() / denom_e1).cpu())
+            updates['normalized']['W_exp1'] = float(torch.sqrt((update_exp1_norm**2 * mask_bm1).sum() / denom_e1).cpu())
+        else:
+            update_exp1_list = torch.mean(update_exp1**2, dim=(0, 2))
+            update_exp1_norm_list = torch.mean(update_exp1_norm**2, dim=(0, 2))
+            updates['raw']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_list)).cpu())
+            updates['normalized']['W_exp1'] = float(torch.sqrt(torch.mean(update_exp1_norm_list)).cpu())
+
         # Second expert layer
         dW2_all = model_curr.w_expert2 - model_init.w_expert2  # [M, N_expert, N]
         # Compute first expert layer output: [batch, N] -> [batch, M, N_expert]
         e1_all = torch.stack([h1 @ (model_curr.w_expert1.mul(model_curr.expert1_scale)[m]) for m in range(model_curr.w_expert1.shape[0])], dim=1)
         e1_all = model_curr.apply_expert_nonlin(e1_all)  # [batch, M, N_expert]
         e1_all = e1_all.contiguous()
-        
+
         update_exp2 = torch.stack([e1_all[:, m, :] @ (dW2_all.mul(model_curr.expert2_scale)[m]) for m in range(dW2_all.shape[0])], dim=1)  # [batch, M, N]
-        update_exp2_list = torch.mean(update_exp2**2, dim=(0, 2))  # [M]
-        
+
         e1_rms = torch.sqrt(torch.mean(e1_all**2, dim=2, keepdim=True)) + 1e-12
         update_exp2_norm = torch.stack([(e1_all / e1_rms)[:, m, :] @ (dW2_all.mul(model_curr.expert2_scale)[m]) for m in range(dW2_all.shape[0])], dim=1)
-        update_exp2_norm_list = torch.mean(update_exp2_norm**2, dim=(0, 2))
-        updates['raw']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_list)).cpu())
-        updates['normalized']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_norm_list)).cpu())
+        if active_mask is not None:
+            N_out2 = update_exp2.shape[2]
+            denom_e2 = batch_size * K * N_out2
+            updates['raw']['W_exp2'] = float(torch.sqrt((update_exp2**2 * mask_bm1).sum() / denom_e2).cpu())
+            updates['normalized']['W_exp2'] = float(torch.sqrt((update_exp2_norm**2 * mask_bm1).sum() / denom_e2).cpu())
+        else:
+            update_exp2_list = torch.mean(update_exp2**2, dim=(0, 2))
+            update_exp2_norm_list = torch.mean(update_exp2_norm**2, dim=(0, 2))
+            updates['raw']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_list)).cpu())
+            updates['normalized']['W_exp2'] = float(torch.sqrt(torch.mean(update_exp2_norm_list)).cpu())
         
         # Output layer: need combined expert output
         # Compute router weights and expert outputs
@@ -462,53 +552,72 @@ def compute_propagating_updates(model_init, model_curr, X, args):
     Δx^l = activation_curr^l(X) - activation_init^l(X).
     """
     updates = {'raw': {}, 'normalized': {}}
-    
+
     with torch.no_grad():
         # Compute activations with current and initial models
         h_curr = X @ (model_curr.input_scale * model_curr.w_in)
         h_curr = model_curr.apply_nonlin(h_curr)
-        
+
         h_init = X @ (model_init.input_scale * model_init.w_in)
         h_init = model_init.apply_nonlin(h_init)
-        
-        # Router: Q_0 @ Δh (includes router_scale)
+
+        # Per-sample top-K active-expert mask from CURRENT router (the router that
+        # actually selects experts at time t). Same convention as effective updates.
+        active_mask, K = _compute_topk_active_mask(model_curr, X, args)
+        batch_size = X.shape[0]
+
+        # Router: Q_0 @ Δh (includes router_scale). No K-masking here: the propagating
+        # update measures a linear projection of Δh through the full [N, M] initial
+        # router weight matrix, not a per-sample top-K activation. Average over all M.
         dh = h_curr - h_init
-        prop_Q = (model_init.router_scale * model_init.w_router).T @ dh.T
+        prop_Q = (model_init.router_scale * model_init.w_router).T @ dh.T  # [M, batch]
         updates['raw']['Q'] = float(torch.sqrt(torch.mean(prop_Q**2)).cpu())
         dh_rms = torch.sqrt(torch.mean(dh**2, dim=1, keepdim=True)) + 1e-12
-        prop_Q_norm = (model_init.router_scale * model_init.w_router).T @ (dh / dh_rms).T
+        prop_Q_norm = (model_init.router_scale * model_init.w_router).T @ (dh / dh_rms).T  # [M, batch]
         updates['normalized']['Q'] = float(torch.sqrt(torch.mean(prop_Q_norm**2)).cpu())
-        
+
         # Expert layers - use efficient batched matmul
         prop_exp1 = torch.stack([dh @ (model_init.w_expert1.mul(model_init.expert1_scale)[m]) for m in range(model_init.w_expert1.shape[0])], dim=1)
-        prop_exp1_list = torch.mean(prop_exp1**2, dim=(0, 2))  # [M]
-        
         prop_exp1_norm = torch.stack([(dh / dh_rms) @ (model_init.w_expert1.mul(model_init.expert1_scale)[m]) for m in range(model_init.w_expert1.shape[0])], dim=1)
-        prop_exp1_norm_list = torch.mean(prop_exp1_norm**2, dim=(0, 2))
-        updates['raw']['W_exp1'] = float(torch.sqrt(torch.mean(prop_exp1_list)).cpu())
-        updates['normalized']['W_exp1'] = float(torch.sqrt(torch.mean(prop_exp1_norm_list)).cpu())
-        
+        if active_mask is not None:
+            N_expert1 = prop_exp1.shape[2]
+            denom_e1 = batch_size * K * N_expert1
+            mask_bm1 = active_mask.unsqueeze(-1)  # [batch, M, 1]
+            updates['raw']['W_exp1'] = float(torch.sqrt((prop_exp1**2 * mask_bm1).sum() / denom_e1).cpu())
+            updates['normalized']['W_exp1'] = float(torch.sqrt((prop_exp1_norm**2 * mask_bm1).sum() / denom_e1).cpu())
+        else:
+            prop_exp1_list = torch.mean(prop_exp1**2, dim=(0, 2))
+            prop_exp1_norm_list = torch.mean(prop_exp1_norm**2, dim=(0, 2))
+            updates['raw']['W_exp1'] = float(torch.sqrt(torch.mean(prop_exp1_list)).cpu())
+            updates['normalized']['W_exp1'] = float(torch.sqrt(torch.mean(prop_exp1_norm_list)).cpu())
+
         # Second expert layer
         # Compute first expert layer output: [batch, N] -> [batch, M, N_expert]
         e1_curr = torch.stack([h_curr @ (model_curr.w_expert1.mul(model_curr.expert1_scale)[m]) for m in range(model_curr.w_expert1.shape[0])], dim=1)
         e1_curr = model_curr.apply_expert_nonlin(e1_curr)  # [batch, M, N_expert]
         e1_curr = e1_curr.contiguous()
-        
+
         e1_init = torch.stack([h_init @ (model_init.w_expert1.mul(model_init.expert1_scale)[m]) for m in range(model_init.w_expert1.shape[0])], dim=1)
         e1_init = model_init.apply_expert_nonlin(e1_init)  # [batch, M, N_expert]
         e1_init = e1_init.contiguous()
-        
+
         de1 = e1_curr - e1_init  # [batch, M, N_expert]
         de1 = de1.contiguous()
-        
+
         prop_exp2 = torch.stack([de1[:, m, :] @ (model_init.w_expert2.mul(model_init.expert2_scale)[m]) for m in range(model_init.w_expert2.shape[0])], dim=1)
-        prop_exp2_list = torch.mean(prop_exp2**2, dim=(0, 2))  # [M]
-        
+
         de1_rms = torch.sqrt(torch.mean(de1**2, dim=2, keepdim=True)) + 1e-12
         prop_exp2_norm = torch.stack([(de1 / de1_rms)[:, m, :] @ (model_init.w_expert2.mul(model_init.expert2_scale)[m]) for m in range(model_init.w_expert2.shape[0])], dim=1)
-        prop_exp2_norm_list = torch.mean(prop_exp2_norm**2, dim=(0, 2))
-        updates['raw']['W_exp2'] = float(torch.sqrt(torch.mean(prop_exp2_list)).cpu())
-        updates['normalized']['W_exp2'] = float(torch.sqrt(torch.mean(prop_exp2_norm_list)).cpu())
+        if active_mask is not None:
+            N_out2 = prop_exp2.shape[2]
+            denom_e2 = batch_size * K * N_out2
+            updates['raw']['W_exp2'] = float(torch.sqrt((prop_exp2**2 * mask_bm1).sum() / denom_e2).cpu())
+            updates['normalized']['W_exp2'] = float(torch.sqrt((prop_exp2_norm**2 * mask_bm1).sum() / denom_e2).cpu())
+        else:
+            prop_exp2_list = torch.mean(prop_exp2**2, dim=(0, 2))
+            prop_exp2_norm_list = torch.mean(prop_exp2_norm**2, dim=(0, 2))
+            updates['raw']['W_exp2'] = float(torch.sqrt(torch.mean(prop_exp2_list)).cpu())
+            updates['normalized']['W_exp2'] = float(torch.sqrt(torch.mean(prop_exp2_norm_list)).cpu())
         
         # Output layer: need Δcombined (change in combined expert output)
         # Current model combined output
@@ -570,7 +679,13 @@ def compute_h_L(model, X, args, model_init=None):
 
 
 def compute_gradient_norms(model):
-    """Compute RMS gradient norms for each parameter group (input, router, experts, output)."""
+    """Compute RMS gradient norms for each parameter group (input, router, experts, output).
+
+    For top-K routing, expert gradients are zero for the (M-K) experts not selected
+    per sample. Averaging over all M experts underreports the per-active-expert
+    gradient magnitude by sqrt(K/M). We correct the expert entries by multiplying
+    by sqrt(M/K), which is equivalent to dividing sum(grad**2) by K instead of M.
+    """
     norms = {}
     if model.w_in.grad is not None:
         norms['W_in'] = float(torch.sqrt(torch.mean(model.w_in.grad**2)).cpu())
@@ -582,6 +697,15 @@ def compute_gradient_norms(model):
         norms['W_exp2'] = float(torch.sqrt(torch.mean(model.w_expert2.grad**2)).cpu())
     if model.w_out.grad is not None:
         norms['W_out'] = float(torch.sqrt(torch.mean(model.w_out.grad**2)).cpu())
+
+    args = getattr(model, 'args', None)
+    topk = getattr(args, 'topk', 0) if args is not None else 0
+    if topk and 0 < topk < model.M:
+        factor = float(model.M / topk) ** 0.5
+        if 'W_exp1' in norms:
+            norms['W_exp1'] *= factor
+        if 'W_exp2' in norms:
+            norms['W_exp2'] *= factor
     return norms
 
 

@@ -18,6 +18,7 @@ from utils.tiny_imagenet import TinyImageNet
 # Set PyTorch memory allocator to avoid fragmentation
 os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
 
+
 class MoEModel(nn.Module):
     def __init__(self, args, scaling_config=None, input_dim=3072):
         super().__init__()
@@ -34,7 +35,7 @@ class MoEModel(nn.Module):
         # Binary MSE: scalar output, Multi-class MSE or CE: vector output
         n_out = 1 if (not args.use_cross_entropy and args.num_classes == 2) else args.num_classes
         self.w_out = nn.Parameter(torch.randn(self.N, n_out))
-        
+
         if scaling_config:
             # Apply init scaling with optional std multiplier
             init_std_mult = args.init_std_mult if args.init_std_mult is not None else 1.0
@@ -50,7 +51,7 @@ class MoEModel(nn.Module):
                 # Flag overrides config
                 if args.router_init == 'zero':
                     self.w_router.data.zero_()
-                # else: keep the scaled init applied above
+                # else (e.g. 'sp'): keep the scaled init applied above
             else:
                 # Use config's default
                 if scaling_config.should_init_zero('w_router'):
@@ -135,12 +136,20 @@ class MoEModel(nn.Module):
             router_weights_topk = F.softmax(topk_vals, dim=-1)
         elif self.args.router_fn == 'sigmoid':
             M_base = self.args.M_base if hasattr(self.args, 'M_base') else 8
-            router_weights_topk = torch.sigmoid(topk_vals) / ((self.M / M_base) ** self.args.router_fn_scale_alpha)
+            if getattr(self.args, 'use_topk_aggregation_norm', False):
+                denom = float(self.args.topk)  # 1/K normalization, K fixed
+            else:
+                denom = (self.M / M_base) ** self.args.router_fn_scale_alpha
+            router_weights_topk = torch.sigmoid(topk_vals) / denom
             if self.args.sigmoid_norm:
                 router_weights_topk = router_weights_topk / (router_weights_topk.sum(dim=-1, keepdim=True) + 1e-10)
         elif self.args.router_fn == 'linear':
             M_base = self.args.M_base if hasattr(self.args, 'M_base') else 8
-            router_weights_topk = topk_vals / ((self.M / M_base) ** self.args.router_fn_scale_alpha)
+            if getattr(self.args, 'use_topk_aggregation_norm', False):
+                denom = float(self.args.topk)
+            else:
+                denom = (self.M / M_base) ** self.args.router_fn_scale_alpha
+            router_weights_topk = topk_vals / denom
         else:
             raise ValueError(f"Unknown router_fn: {self.args.router_fn}")
 
@@ -268,12 +277,20 @@ class MoEModel(nn.Module):
                 router_weights = F.softmax(router_logits, dim=-1)
             elif self.args.router_fn == 'sigmoid':
                 M_base = self.args.M_base if hasattr(self.args, 'M_base') else 8
-                router_weights = torch.sigmoid(router_logits) / ((self.M / M_base) ** self.args.router_fn_scale_alpha)
+                if getattr(self.args, 'use_topk_aggregation_norm', False) and self.args.topk and self.args.topk > 0:
+                    denom = float(self.args.topk)
+                else:
+                    denom = (self.M / M_base) ** self.args.router_fn_scale_alpha
+                router_weights = torch.sigmoid(router_logits) / denom
                 if self.args.sigmoid_norm:
                     router_weights = router_weights / (router_weights.sum(dim=-1, keepdim=True) + 1e-10)
             elif self.args.router_fn == 'linear':
                 M_base = self.args.M_base if hasattr(self.args, 'M_base') else 8
-                router_weights = router_logits / ((self.M / M_base) ** self.args.router_fn_scale_alpha)
+                if getattr(self.args, 'use_topk_aggregation_norm', False) and self.args.topk and self.args.topk > 0:
+                    denom = float(self.args.topk)
+                else:
+                    denom = (self.M / M_base) ** self.args.router_fn_scale_alpha
+                router_weights = router_logits / denom
             else:
                 raise ValueError(f"Unknown router_fn: {self.args.router_fn}")
 
@@ -390,6 +407,7 @@ def main():
     parser.add_argument('--router_fn_scale_alpha', type=float, default=None, help='Scale sigmoid router weights by (M_base/M)^alpha (default None = use config default)')
     parser.add_argument('--M_base', type=int, default=8, help='Base number of experts for alpha scaling')
     parser.add_argument('--separate_aggregation', action='store_true', help='Separate scaling for h^L_0 (by 1/M^0.5) and Delta h^L (by 1/M)')
+    parser.add_argument('--use_topk_aggregation_norm', action='store_true', help='Divide router weights by topk (K) instead of by (M/M_base)^alpha (sparse scaling paths).')
     parser.add_argument('--post_agg_nonlin', type=str, default=None, choices=[None, 'rmsnorm', 'sigmoid'], help='Post-aggregation nonlinearity before output layer')
     parser.add_argument('--post_agg_mult', type=float, default=0.001, help='Scalar multiplier applied before sigmoid post-aggregation nonlinearity')
     parser.add_argument('--use_residual', action='store_true', help='Add residual connection from input to output (skip experts and router)')
@@ -411,8 +429,8 @@ def main():
     parser.add_argument('--init_std_mult', type=float, default=None, help='Init std multiplier for all layers (default: 1.0)')
     
     # layerwise initialization, weight multipliers and learning rates
-    parser.add_argument('--router_init', type=str, default=None, choices=['zero', 'mup', 'ntp', 'nonasymp', 'nonasympsqrt', None],
-                        help='Router init: zero (Q=0), mup (forward scale=1/N), ntp (forward scale=1/sqrt(N)), nonasymp (std: (fanin / (sqrt(fanout) + sqrt(fanin)))^(-1) * N, fanin=N, fanout=M, scale=1/N), nonasympsqrt (std: (fanin / (sqrt(fanout) + sqrt(fanin)))^(-1) * sqrt(N), scale=1/sqrt(N)), None (use scaling config)')
+    parser.add_argument('--router_init', type=str, default=None, choices=['zero', 'sp', 'mup', 'ntp', 'nonasymp', 'nonasympsqrt', None],
+                        help='Router init: zero (Q=0), sp (scaling-config path: keep the config draw, std=init_std_mult/sqrt(N); overrides config zero-init), mup (forward scale=1/N), ntp (forward scale=1/sqrt(N)), nonasymp (std: (fanin / (sqrt(fanout) + sqrt(fanin)))^(-1) * N, fanin=N, fanout=M, scale=1/N), nonasympsqrt (std: (fanin / (sqrt(fanout) + sqrt(fanin)))^(-1) * sqrt(N), scale=1/sqrt(N)), None (use scaling config)')
     parser.add_argument('--last_layer_init', type=str, default=None, choices=['mup', 'ntp', 'zero', None],
                         help='Last layer init: mup (forward scale=1/N), ntp (forward scale=1/sqrt(N)), zero (w_out=0), None (use scaling config)')
     parser.add_argument('--first_expert_layer_init', type=str, default='mup', choices=['mup', 'ntp'],

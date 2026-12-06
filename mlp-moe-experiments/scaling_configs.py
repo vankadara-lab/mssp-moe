@@ -45,6 +45,21 @@ class ScalingConfig:
         """Return default router_fn_scale_alpha for this config"""
         return 0.0
 
+    def scales_topk_with_width(self):
+        """Whether K (top-k active experts) should scale with N in allscaling coord checks.
+        Fixed-E configs and any 'sparse' variant hold K constant instead."""
+        return 'fixed_E' not in self.name and 'sparse' not in self.name
+
+    def topk_for_width_override(self, N, M, N_expert, base_topk):
+        """Return an explicit K for the given width. Default None means the
+        runner uses its own topk scaling logic (base_topk * (N/N_base) when
+        scales_topk_with_width() is True, else base_topk)."""
+        return None
+
+    def uses_topk_aggregation_norm(self):
+        """Whether router weights should be divided by K (fixed active experts) instead
+        of by (M/M_base)^alpha. Enabled for any 'sparse' variant."""
+        return 'sparse' in self.name
 
 # ============================================================================
 # Fixed-E variants: M fixed at M_BASE, N and N_expert scale proportionally
@@ -259,6 +274,142 @@ class MuPJiangAdamAllScalingConfig(AllScalingBase):
         return 1.0
 
 
+class MSSPAdamSparseAllScalingConfig2(AllScalingBase):
+    """MSSP (Adam) for many large experts with fixed K: M, N, N_expert scale
+    proportionally while K stays fixed, with 1/K aggregation.
+
+    Tie the experts with --share_expert_weights_in --share_expert_weights_out.
+    The router is zero-initialized by default; with tied experts and
+    deterministic top-K tie-breaking a zero router never breaks the symmetry,
+    so pass --router_init sp for the standard 1/sqrt(N) router init.
+    """
+    def get_init_scale(self, param_name, N, M, N_expert, fanin, fanout):
+        if param_name == 'w_out':
+            return 1.0 / N
+        return 1.0 / np.sqrt(fanin)
+
+    def get_lr_scale(self, param_name, N, M, N_expert, base_lr, fanin):
+        return base_lr / fanin
+
+    def get_adam_eps_scale(self, param_name, N, M, N_expert):
+        width_factor = N # / N_BASE
+        expert_factor = M # / M_BASE
+        if param_name == 'w_in':
+            return width_factor**(-1)
+        elif param_name == 'w_router':
+            return 1
+        elif param_name in ['w_expert1', 'w_expert2']:
+            return width_factor**(-1)
+        return width_factor**0  # w_out
+
+    def get_default_alpha(self):
+        return 0.0
+
+    def should_init_zero(self, param_name):
+        if param_name == 'w_router':
+            return True
+        return super().should_init_zero(param_name)
+
+
+# ============================================================================
+# MSSP on the intermediate path K = N_e = M ~ sqrt(N)
+# ============================================================================
+# Convention:
+#   N_BASE = 256, exact squares only (N in {256, 1024, 4096, 16384, ...}).
+#   K_BASE = N_EXPERT_BASE_SQRTN = M_BASE_SQRTN = 16 (= sqrt(256)).
+#   Every quantity scales as sqrt(N):
+#     M(N) = 16 * sqrt(N/256), N_e(N) = 16 * sqrt(N/256), K(N) = 16 * sqrt(N/256)
+#   For exact-square N these are integers: 16, 32, 64, 128.
+#   G = N/N_e = sqrt(N)*sqrt(256)/16 = sqrt(N) => G = 16, 32, 64, 128 (= M).
+#   M/G = 1 => 1 expert per group => grouped-tied init is a no-op.
+N_BASE_SQRTN = 256
+_SQRTN_ANCHOR = 16  # M = N_e = K at N=N_BASE_SQRTN
+
+
+class MSSPAdamSparseSqrtNConfig(ScalingConfig):
+    """MSSP (Adam) on the intermediate path M, N_e, K ~ sqrt(N).
+
+    Every scale exponent is 1/2: M ~ sqrt(N), N_e ~ sqrt(N), K ~ sqrt(N).
+    G = N/N_e ~ sqrt(N), so M/G = 1 (1 expert per group => independent
+    experts; no tying needed). Requires K*N_e = Omega(N) => feasible with
+    K*N_e = N exactly.
+
+    Config semantics:
+      - Init: W_e1 ~ N(0, 1/N) (standard); W_e2 ~ N(0, G/N_e = 1) [width-
+        independent since G/N_e = N/N_e^2 = 1 at mu=1/2]; W_out ~ 0;
+        W_router ~ 0 (kappa < 1).
+      - Adam LRs unchanged: standard eta/fanin per layer.
+      - Adam eps: eps_Q = 1/K, eps_e1 = 1/(K*N_e), eps_e2 = 1/(K*N).
+      - Router uses 1/K aggregation normalization (via `uses_topk_aggregation_norm`).
+      - K schedule: K = N_e per width, handled in run_full_coordinate_check
+        via `scales_topk_with_width()` + `topk_for_width_override()` hook.
+    """
+    def adjust_dimensions(self, N, M, N_expert, base_N=64, width_factor=0.25, expert_factor=16):
+        # sqrt-N scaling anchored at N_BASE_SQRTN=256 => M = N_e = 16*sqrt(N/256)
+        # For exact squares (N in {256, 1024, 4096, ...}) this is integer.
+        scale_sqrt = np.sqrt(N / N_BASE_SQRTN)
+        M_out = int(round(_SQRTN_ANCHOR * scale_sqrt))
+        N_e_out = int(round(_SQRTN_ANCHOR * scale_sqrt))
+        return M_out, N_e_out
+
+    def topk_for_width_override(self, N, M, N_expert, base_topk):
+        # K = N_e per width (kappa = mu = 1/2)
+        return N_expert
+
+    def num_expert_groups(self, N, M, N_expert):
+        # G = N / N_e. For exact squares this equals M: one expert per group,
+        # so the experts are initialized independently.
+        return max(1, N // N_expert)
+
+    def get_init_scale(self, param_name, N, M, N_expert, fanin, fanout):
+        if param_name == 'w_out':
+            return 1.0 / N
+        if param_name == 'w_expert2':
+            # Std = sqrt(G/N_e) = sqrt(N/N_e^2). At mu=1/2 with N_e=sqrt(N)
+            # this evaluates to 1 for every width (width-independent).
+            G = self.num_expert_groups(N, M, N_expert)
+            return float(np.sqrt(G / N_expert))
+        # w_in, w_expert1, w_router: standard 1/sqrt(fanin)
+        return 1.0 / np.sqrt(fanin)
+
+    def get_forward_scale(self, param_name, N, M, N_expert, fanin, fanout):
+        # AllScaling-style: identity forward multiplier; init carries the width
+        # scaling.
+        return 1.0
+
+    def get_lr_scale(self, param_name, N, M, N_expert, base_lr, fanin):
+        # Adam LRs unchanged: standard eta/fanin per layer (per spec).
+        return base_lr / fanin
+
+    def get_adam_eps_scale(self, param_name, N, M, N_expert):
+        # K = N_e for this parameterization (kappa = mu = 1/2). Encode ratios
+        # against the base eps so it composes with --adam_eps.
+        K = N_expert
+        if param_name == 'w_router':
+            return 1.0 / K
+        if param_name == 'w_expert1':
+            return 1.0 / (K * N_expert)
+        if param_name == 'w_expert2':
+            return 1.0 / (K * N)
+        # w_in, w_out: unchanged
+        return 1.0
+
+    def get_default_alpha(self):
+        return 0.0
+
+    def scales_topk_with_width(self):
+        # K = N_e grows with width; runner should call topk_for_width_override.
+        return True
+
+    def uses_topk_aggregation_norm(self):
+        return True
+
+    def should_init_zero(self, param_name):
+        if param_name == 'w_router':
+            return True  # kappa = 1/2 < 1 => Q_0 = 0
+        return super().should_init_zero(param_name)
+
+
 # ============================================================================
 # Bottleneck variants: M, N scale proportionally, N_expert stays constant
 # ============================================================================
@@ -435,8 +586,11 @@ CONFIGS = {
     'mup_adam_allscaling_stdinit_ours': MuPMSSPAdamAllScalingConfig('mup_adam_allscaling_stdinit_ours'), # Adam mup baseline and ours when sharing expert init
     'mup_adam_jiang_allscaling_multfree': MuPJiangAdamAllScalingConfig('mup_adam_jiang_allscaling_multfree'), # Jiang-style muP-Adam (router 1/N, global Adam epsilon)
     'mup_adam_globaleps_allscaling_multfree': MuPAdamAllScalingGlobalEpsConfig('mup_adam_globaleps_allscaling_multfree'), # Adam second baseline
-}
 
+    # Sparse scaling paths (K fixed, and K = N_e = M ~ sqrt(N)), both with 1/K aggregation
+    'mup_adam_sparse_allscaling_ours2': MSSPAdamSparseAllScalingConfig2('mup_adam_sparse_allscaling_ours2'),
+    'mup_adam_sparse_allscaling_mssp_sqrtN': MSSPAdamSparseSqrtNConfig('mup_adam_sparse_allscaling_mssp_sqrtN'),
+}
 
 
 def get_config(name):

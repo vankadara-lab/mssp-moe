@@ -3034,6 +3034,7 @@ def plot_joint_overview(all_data, results_dir, timestep_stride=5):
         _cfg_lower = config.lower()
         _is_bottleneck = 'bottleneck' in _cfg_lower
         _is_allscaling = 'allscaling' in _cfg_lower or 'allscale' in _cfg_lower
+        _is_sparse = 'sparse' in _cfg_lower
         _is_bottleneck_mssp = (_is_bottleneck and 'stdinit' not in _cfg_lower
                                and 'heuristic' not in _cfg_lower
                                and 'jiang' not in _cfg_lower
@@ -3117,15 +3118,27 @@ def plot_joint_overview(all_data, results_dir, timestep_stride=5):
             ax_gn.fill_between(ts_arr, exp_arr - 2 * std_arr, exp_arr + 2 * std_arr,
                                 color=color, alpha=0.35)
             seen_layers.add(layer)
-        # Expected exponent reference lines for regime II (bottleneck) and III (allscaling)
+        # Expected exponent reference lines for regime II (bottleneck), III (allscaling)
+        # and the sparse path with K fixed (expert layers don't grow with M, so slope -1).
         if _is_bottleneck or _is_allscaling:
-            _expected_gn = {
-                'W_in':   -1,
-                'Q':      -1,
-                'W_exp1': -1 if _is_bottleneck else -2,
-                'W_exp2': -2,
-                'W_out':   0,
-            }
+            if _is_sparse:
+                _expected_gn = {
+                    'W_in':   -1,
+                    # only ~K/M of the batch touches each router column, so the
+                    # per-column RMS scales as sqrt(K/M) with K fixed, M ∝ N: -0.5
+                    'Q':      -0.5,
+                    'W_exp1': -1,
+                    'W_exp2': -1,
+                    'W_out':   0,
+                }
+            else:
+                _expected_gn = {
+                    'W_in':   -1,
+                    'Q':      -1,
+                    'W_exp1': -1 if _is_bottleneck else -2,
+                    'W_exp2': -2,
+                    'W_out':   0,
+                }
             _plotted_layers = {l for l, (ts, _, __) in traj_gn.items() if ts}
             # Group layers by expected value, then stagger ±0.02 to avoid overlap
             from collections import defaultdict as _dd

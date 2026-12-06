@@ -44,6 +44,31 @@ python run_full_coordinate_check.py \
   --results_dir results/coord_check
 ```
 
+### Sparse scaling paths
+Both paths divide the routing weights by K automatically. Many large experts with fixed K = 4
+(tied experts, standard router init):
+```bash
+python run_full_coordinate_check.py \
+  --configs mup_adam_sparse_allscaling_ours2 --optimizer adam \
+  --share_expert_weights_in --share_expert_weights_out \
+  --routing_mode topk --topk 4 --router_init sp --last_layer_init zero \
+  --widths_allscaling 256 512 1024 2048 \
+  --dataset tinyimagenet --P 50000 --T 200 --seeds 42 43 44 45 \
+  --eta 0.16 --init_std_mult 0.25 --lr_mult_in 4 --lr_mult_out 16 \
+  --lr_mult_router 0.25 --lr_mult_expert1 0.0625 --lr_mult_expert2 0.25 \
+  --results_dir results/sparse_fixed_k
+```
+Intermediate path K = N_e = M = 16 √(N/256) (exact-square widths):
+```bash
+python run_full_coordinate_check.py \
+  --configs mup_adam_sparse_allscaling_mssp_sqrtN --optimizer adam \
+  --routing_mode topk --topk 16 --last_layer_init zero \
+  --widths_allscaling 256 1024 4096 \
+  --dataset tinyimagenet --P 50000 --T 200 --seeds 42 43 44 45 \
+  --eta 0.001 \
+  --results_dir results/sparse_sqrt_n
+```
+
 ### Learning rate sweep
 ```bash
 python run_lr_sweep.py \
@@ -89,6 +114,8 @@ and activation RMS being width independent is a necessary but not sufficient con
 | Fixed-E | `fixed_E_*` | N (scales) | 8 (fixed) |
 | Bottleneck | `*_bottleneck_*` | 16 (fixed) | N/16 (scales) |
 | All-Scaling | `*_allscaling_*` | N (scales) | N/16 (scales) |
+| Sparse, fixed K | `mup_adam_sparse_allscaling_ours2` | N (scales) | N/16 (scales), K fixed |
+| Sparse, √N | `mup_adam_sparse_allscaling_mssp_sqrtN` | 16 √(N/256) | 16 √(N/256), K = M |
 
 ## Key parameters
 
@@ -100,7 +127,7 @@ and activation RMS being width independent is a necessary but not sufficient con
 | `--scaling_config` | Parameterization (see `scaling_configs.py`) |
 | `--router_fn` | Router activation (`sigmoid`, `softmax`, `linear`) |
 | `--topk` | Routing: 0=soft, k=top-k sparse |
-| `--router_init` | Router init: `zero`, `mup`, `ntp` |
+| `--router_init` | Router init: `zero`, `sp` (keep the config's random draw), `mup`, `ntp` |
 | `--num_gpus` | Parallel GPU workers (-1=auto, 0=CPU) |
 | `--use_optimal` | Load tuned LR multipliers from `tuned_multipliers.py` |
 | `--last_layer_init` | Output layer init: `zero` (recommended), `mup` |

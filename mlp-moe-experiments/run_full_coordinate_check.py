@@ -23,7 +23,7 @@ def _run_gpu_bucket(bucket):
 
 def _run_single_job(args_tuple):
     """Run a single training job (must be at module level for pickling)"""
-    config_name, N, seed, config_router_fn, P, P_val, T, eta, results_dir, nonlin, router_fn_scale_alpha, optimizer, adam_eps, router_init, last_layer_init, sigmoid_norm, input_lr_zero, separate_aggregation, post_agg_nonlin, use_residual, expert_nonlin, init_std_mult, lr_mult_in, lr_mult_out, lr_mult_router, lr_mult_expert1, lr_mult_expert2, dataset, topk, extensive_logging, share_expert_weights_in, share_expert_weights_out, topk_mini_batch_size, eval_chunk_size, gpu_id = args_tuple
+    config_name, N, seed, config_router_fn, P, P_val, T, eta, results_dir, nonlin, router_fn_scale_alpha, optimizer, adam_eps, router_init, last_layer_init, sigmoid_norm, input_lr_zero, separate_aggregation, post_agg_nonlin, use_residual, expert_nonlin, init_std_mult, lr_mult_in, lr_mult_out, lr_mult_router, lr_mult_expert1, lr_mult_expert2, dataset, topk, extensive_logging, share_expert_weights_in, share_expert_weights_out, topk_mini_batch_size, eval_chunk_size, use_topk_aggregation_norm, gpu_id = args_tuple
 
     print(f"\nRunning {config_name} N={N} seed={seed} topk={topk} on GPU {gpu_id}")
 
@@ -89,6 +89,8 @@ def _run_single_job(args_tuple):
         cmd.extend(['--topk_mini_batch_size', str(topk_mini_batch_size)])
     if eval_chunk_size is not None:
         cmd.extend(['--eval_chunk_size', str(eval_chunk_size)])
+    if use_topk_aggregation_norm:
+        cmd.append('--use_topk_aggregation_norm')
 
     import os
     env = os.environ.copy()
@@ -102,7 +104,7 @@ def _run_single_job(args_tuple):
         return False
 
 
-def run_coordinate_check(configs, widths, widths_allscaling, P, P_val, T, eta, results_dir, seeds=[42], nonlin='tanh', router_fn='softmax', sigmoid_norm=False, router_init=None, last_layer_init=None, input_lr_zero=False, router_fn_scale_alpha=None, optimizer='sgd', adam_eps=1e-8, num_gpus=0, separate_aggregation=False, post_agg_nonlin=None, use_residual=False, expert_nonlin=None, init_std_mult=None, lr_mult_in=None, lr_mult_out=None, lr_mult_router=None, lr_mult_expert1=None, lr_mult_expert2=None, dataset='tinyimagenet', topk=None, extensive_logging=True, share_expert_weights_in=False, share_expert_weights_out=False, topk_mini_batch_size=None, eval_chunk_size=None):
+def run_coordinate_check(configs, widths, widths_allscaling, P, P_val, T, eta, results_dir, seeds=[42], nonlin='tanh', router_fn='softmax', sigmoid_norm=False, router_init=None, last_layer_init=None, input_lr_zero=False, router_fn_scale_alpha=None, optimizer='sgd', adam_eps=1e-8, num_gpus=0, separate_aggregation=False, post_agg_nonlin=None, use_residual=False, expert_nonlin=None, init_std_mult=None, lr_mult_in=None, lr_mult_out=None, lr_mult_router=None, lr_mult_expert1=None, lr_mult_expert2=None, dataset='tinyimagenet', topk=None, extensive_logging=True, share_expert_weights_in=False, share_expert_weights_out=False, topk_mini_batch_size=None, eval_chunk_size=None, use_topk_aggregation_norm=False):
     """Run coordinate check experiments"""
 
     print(f"Starting coordinate check...")
@@ -136,14 +138,24 @@ def run_coordinate_check(configs, widths, widths_allscaling, P, P_val, T, eta, r
 
         for N in widths_to_use:
             if topk is not None and topk > 0:
-                if is_fixed_e:
-                    topk_for_width = topk
-                elif is_scaling:
+                config_obj = CONFIGS[config_name]
+                # Configs may specify K per width explicitly via
+                # topk_for_width_override (e.g. MSSP arbitrary-polynomial with
+                # kappa in (0, 1)). If it returns None, fall back to the
+                # legacy proportional scaling / fixed-K behaviour.
+                M_for_width, N_e_for_width = config_obj.adjust_dimensions(N, 0, 0)
+                override = config_obj.topk_for_width_override(N, M_for_width, N_e_for_width, topk)
+                if override is not None:
+                    topk_for_width = int(override)
+                    print(f"  {config_name} N={N}: topk_for_width_override -> K={topk_for_width}")
+                elif is_scaling and config_obj.scales_topk_with_width():
                     base_N = 128
                     topk_for_width = int(topk * (N / base_N))
                     print(f"  {config_name} N={N}: scaling topk from base {topk} to {topk_for_width} (M={N//16})")
                 else:
                     topk_for_width = topk
+                    if is_scaling:
+                        print(f"  {config_name} N={N}: keeping topk fixed at {topk} (config opts out of width scaling)")
             else:
                 topk_for_width = topk
 
@@ -154,7 +166,7 @@ def run_coordinate_check(configs, widths, widths_allscaling, P, P_val, T, eta, r
     job_args = []
     for i, (config_name, N, seed, config_router_fn, topk_for_width) in enumerate(jobs):
         gpu_id = i % num_gpus if num_gpus > 0 else 0
-        job_args.append((config_name, N, seed, config_router_fn, P, P_val, T, eta, results_dir, nonlin, router_fn_scale_alpha, optimizer, adam_eps, router_init, last_layer_init, sigmoid_norm, input_lr_zero, separate_aggregation, post_agg_nonlin, use_residual, expert_nonlin, init_std_mult, lr_mult_in, lr_mult_out, lr_mult_router, lr_mult_expert1, lr_mult_expert2, dataset, topk_for_width, extensive_logging, share_expert_weights_in, share_expert_weights_out, topk_mini_batch_size, eval_chunk_size, gpu_id))
+        job_args.append((config_name, N, seed, config_router_fn, P, P_val, T, eta, results_dir, nonlin, router_fn_scale_alpha, optimizer, adam_eps, router_init, last_layer_init, sigmoid_norm, input_lr_zero, separate_aggregation, post_agg_nonlin, use_residual, expert_nonlin, init_std_mult, lr_mult_in, lr_mult_out, lr_mult_router, lr_mult_expert1, lr_mult_expert2, dataset, topk_for_width, extensive_logging, share_expert_weights_in, share_expert_weights_out, topk_mini_batch_size, eval_chunk_size, use_topk_aggregation_norm, gpu_id))
 
     if num_gpus > 0:
         import multiprocessing as mp
@@ -236,6 +248,7 @@ def main():
     parser.add_argument('--share_expert_weights_out', action='store_true', help='Share output layer weights across all experts at initialization')
     parser.add_argument('--topk_mini_batch_size', type=int, default=None, help='Mini-batch size for memory-efficient topk routing (processes this many samples at once per expert). Useful for large N to avoid OOM.')
     parser.add_argument('--eval_chunk_size', type=int, default=None, help='Chunk size for topk evaluation to avoid OOM (processes batches in chunks during eval). Useful for large N to avoid OOM.')
+    parser.add_argument('--use_topk_aggregation_norm', action='store_true', help='Force 1/K aggregation normalization (divide router weights by topk instead of by (M/M_base)^alpha). Auto-enabled for configs whose name contains "sparse".')
 
     args = parser.parse_args()
 
@@ -289,6 +302,13 @@ def main():
         elif args.routing_mode == 'topk':
             args.topk = 2
         print(f"Auto-setting --topk={args.topk} based on --routing_mode={args.routing_mode}")
+
+    # Auto-enable 1/K aggregation normalization for configs that opt in via uses_topk_aggregation_norm()
+    if not args.use_topk_aggregation_norm and len(args.configs) == 1:
+        cfg = CONFIGS.get(args.configs[0])
+        if cfg is not None and cfg.uses_topk_aggregation_norm():
+            args.use_topk_aggregation_norm = True
+            print(f"Enabling 1/K aggregation normalization (K={args.topk}) for {args.configs[0]}")
 
     if args.separate_aggregation and args.router_fn_scale_alpha is None:
         args.router_fn_scale_alpha = 0.0
@@ -356,7 +376,8 @@ def main():
             args.share_expert_weights_in,
             args.share_expert_weights_out,
             args.topk_mini_batch_size,
-            args.eval_chunk_size
+            args.eval_chunk_size,
+            args.use_topk_aggregation_norm
         )
 
     if not args.skip_plots:

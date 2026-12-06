@@ -82,7 +82,9 @@ def format_label(text):
 
     label = LABEL_MAP.get(base_text)
     if label is None:
-        label = base_text.replace('standard', 'NTP').replace('sp', 'NTP').replace('_', ' ').title()
+        # whole-token replacement, so 'sparse' does not become 'NTParse'
+        tokens = ['NTP' if t in ('standard', 'sp') else t for t in base_text.split('_')]
+        label = ' '.join(tokens).title().replace('Ntp', 'NTP')
 
     return label + routing_suffix + init_suffix
 
@@ -116,6 +118,22 @@ def format_subplot_title(config_name, metadata=None, include_regime=True):
     return f'{base_label} ({optimizer})'
 
 
+def _router_init_from_configs(results_dir):
+    """Return the router_init shared by all run configs in results_dir, else None."""
+    if not results_dir:
+        return None
+    import glob
+    import json
+    vals = set()
+    for f in glob.glob(os.path.join(results_dir, '**', 'config_*.json'), recursive=True):
+        try:
+            with open(f) as fh:
+                vals.add(json.load(fh).get('router_init'))
+        except Exception:
+            pass
+    return vals.pop() if len(vals) == 1 else None
+
+
 def get_figure_title(config_name, results_dir=None):
     """Return the base figure title for a config, matching the joint-RCC suptitle logic.
 
@@ -124,6 +142,21 @@ def get_figure_title(config_name, results_dir=None):
     run without the llzero+rinitzero flags.
     """
     _d = os.path.basename(os.path.normpath(results_dir)) if results_dir else ''
+
+    # Sparse sqrt-N path: M = N_e = K ~ sqrt(N)
+    if 'sparse' in config_name and 'sqrtN' in config_name:
+        optimizer = get_optimizer_from_config(config_name)
+        return f'MSSP Sparse, K = N\u2091 = M \u221d \u221aN ({optimizer}, N \u2192 \u221e)'
+
+    # Sparse fixed-K path: K constant while M, N, N_e grow
+    if 'sparse' in config_name and 'sqrtN' not in config_name:
+        rinit = _router_init_from_configs(results_dir)
+        if rinit is None:
+            rinit = 'zero' if config_name.endswith('ours2') else ''
+        rinit_label = {'zero': 'router zero init', 'sp': 'router 1/\u221aN init'}.get(rinit, '')
+        parts = ['MSSP Allscaling Sparse', 'fixed K'] + ([rinit_label] if rinit_label else [])
+        optimizer = get_optimizer_from_config(config_name)
+        return f"{', '.join(parts)} ({optimizer}, {get_scaling_regime(config_name)})"
 
     _is_allscaling = any(x in config_name for x in ['allscaling', 'allscale'])
     _is_fixed_E_mup = 'fixed_e' in config_name.lower()
