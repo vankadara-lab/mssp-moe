@@ -3,8 +3,8 @@ Scaling configurations for weight initialization, per-parameter LR scaling,
 and forward-pass scaling (attention logits, output logits, input embeddings).
 
 Each ScalingConfig subclass bundles all these decisions into one pluggable object.
-StandardScaling provides vanilla 1/sqrt(fan_in) init. Other configs (muP, MSSP, etc.) according to Table 1 in https://arxiv.org/pdf/2605.14200. New configs
-can be added without touching model.py or train.py.
+StandardScaling provides vanilla 1/sqrt(fan_in) init. The muP and MSSP configs follow the paper
+(https://arxiv.org/abs/2605.14200). New configs can be added without touching model.py or train.py.
 """
 
 import torch
@@ -213,7 +213,7 @@ class MupDense(ScalingConfig):
 
 class MupFixedE(ScalingConfig):
     """muP for Regime I (fixed-E): n and n_e scale proportionally, m and top-k are
-    fixed (Table 1 in https://arxiv.org/abs/2605.14200). n = n_embd, m = n_exp,
+    fixed. n = n_embd, m = n_exp,
     n_e = expert hidden width = moe_ratio * n.
 
     Layer  | std      | LR       | eps
@@ -288,7 +288,7 @@ class MSSPFixedE(MupFixedE):
     Output | 0        | n^-1     | n^0
     ---------------------------------------
 
-    Last layer initialized to zero. Note (paper, Table B.1): a zero router needs
+    Last layer initialized to zero. Note: a zero router needs
     some initial randomness in the routing mechanism for top-k routing; with
     softmoe (top_k == n_exp) this is a non-issue.
     """
@@ -306,7 +306,7 @@ class MSSPFixedE(MupFixedE):
 
 class MSSPBottleneck(ScalingConfig):
     """MSSP for Regime II (bottleneck): n, m and top-k scale proportionally, the
-    expert hidden width n_e stays fixed (Table 1 in https://arxiv.org/abs/2605.14200).
+    expert hidden width n_e stays fixed.
     n = n_embd, m = n_exp, n_e = expert hidden width (constant).
 
     Layer  | std            | LR           | eps
@@ -407,8 +407,8 @@ class MupBottleneck(MSSPBottleneck):
 # ============================================================================
 
 class MupAllScale(ScalingConfig):
-    """muP for Regime III (all-scale): n, n_e, m and top-k all scale proportionally
-    (Table 1 in https://arxiv.org/abs/2605.14200). n = n_embd, m = n_exp,
+    """muP for Regime III (all-scale): n, n_e, m and top-k all scale proportionally.
+    n = n_embd, m = n_exp,
     n_e = expert hidden width = moe_ratio * n (so n_e^-1 == n^-1 up to a constant).
 
     Layer  | std      | LR       | eps
