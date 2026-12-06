@@ -134,7 +134,7 @@ class Block(nn.Module):
         self.ln_2 = RMSNorm(config.n_embd, eps=config.rms_norm_epsilon, elementwise_affine=config.rms_norm_elementwise_affine)
         self.use_moe = use_moe
         # depth scaling: scale each residual branch output by base_depth/n_layer so that
-        # the total residual update stays O(1) regardless of depth (depth-muP)
+        # the total residual update stays O(1) regardless of depth (CompleteP)
         self.depth_scale = config.base_depth / config.n_layer if config.depth_scaling else 1.0
         if use_moe:
             if config.moe_implementation == "nanomoe":
@@ -381,9 +381,7 @@ class GPT(nn.Module):
         cos = self.cos[:t]
         sin = self.sin[:t]
         # gather per-MoE-layer auxiliary/z-loss terms and diagnostic dicts as we go.
-        # blocks return (x, None) when dense or (x, (aux, z, diag)) when MoE; both the
-        # loss terms and the diagnostics are plain tensor outputs (no MANAGER side
-        # effects inside the graph), which keeps forward compile / CUDA-graph friendly.
+        # blocks return (x, None) when dense or (x, (aux, z, diag)) when MoE.
         aux_terms, z_terms, moe_diags = [], [], []
         for block in self.transformer.h:
             if self.config.gradient_checkpointing and self.training:
