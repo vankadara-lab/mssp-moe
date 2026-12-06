@@ -3,7 +3,7 @@ Scaling configurations for weight initialization, per-parameter LR scaling,
 and forward-pass scaling (attention logits, output logits, input embeddings).
 
 Each ScalingConfig subclass bundles all these decisions into one pluggable object.
-StandardScaling provides vanilla 1/sqrt(fan_in) init. Future configs (muP, etc.)
+StandardScaling provides vanilla 1/sqrt(fan_in) init. Other configs (muP, MSSP, etc.) according to Table 1 in https://arxiv.org/pdf/2605.14200. New configs
 can be added without touching model.py or train.py.
 """
 
@@ -106,7 +106,6 @@ class ScalingConfig:
     """
 
     BASE_WIDTH = 256
-    BASE_EXPERTS = 8
 
     # --- initialization ----------------------------------------------------
 
@@ -204,25 +203,35 @@ class MupDense(ScalingConfig):
     def lr_scale(self, role, config):
         if is_input_like(role):
             return 1.0
-        # all matrix params (hidden + output): 1/m
-        return 1 / config.n_embd
+        # all matrix params (hidden + output): n^-1, normalised so that
+        # lr_scale == 1 at BASE_WIDTH (same convention as the MoE classes)
+        return self.BASE_WIDTH / config.n_embd
 
 # ============================================================================
-# Fixed-E: M fixed at M_BASE, N and N_expert scale proportionally
+# Fixed-E (Regime I): M fixed at M_BASE, N and N_expert scale proportionally
 # ============================================================================
 
 class MupFixedE(ScalingConfig):
-    """muP for fixed experts and trainable router.
+    """muP for Regime I (fixed-E): n and n_e scale proportionally, m and top-k are
+    fixed (Table 1 in https://arxiv.org/abs/2605.14200). n = n_embd, m = n_exp,
+    n_e = expert hidden width = moe_ratio * n.
 
-    Layer | std      | LR       | eps
-    -----------------------------------
-    Input | n^0      | n^0      | n^-1
-    ------------------------------------
-    Hidden| n^-1/2   | n^-1     | n^-1
-    ------------------------------------
-    Output| n^-1     | n^-1     | n^0
+    Layer  | std      | LR       | eps
+    ---------------------------------------
+    Input  | n^0      | n^0      | n^-1
+    ---------------------------------------
+    Hidden | n^-1/2   | n^-1     | n^-1
+    ---------------------------------------
+    Router | n^-1     | n^-1     | n^0
+    ---------------------------------------
+    Exp in | n^-1/2   | n^-1     | n^-1
+    ---------------------------------------
+    Exp out| n^-1/2   | n^-1     | n^-1
+    ---------------------------------------
+    Output | 0        | n^-1     | n^0
+    ---------------------------------------
 
-    Router is output-like. Last layer initialized to zero.
+    Router is output-like (init n^-1, eps n^0). Last layer initialized to zero.
     """
 
     @torch.no_grad()
@@ -233,7 +242,7 @@ class MupFixedE(ScalingConfig):
         if role == 'embedding':
             torch.nn.init.normal_(param, mean=0.0, std=0.02)
             return
-        
+
         if role == "router":
             torch.nn.init.normal_(param, mean=0.0, std=1. / fan_in)
             return
@@ -251,94 +260,72 @@ class MupFixedE(ScalingConfig):
             return 1.0
         # all other n^-1
         return self.BASE_WIDTH / config.n_embd
-    
+
     def eps_scale(self, role, config):
         if role == 'output' or role == 'router':
             return 1.0
-        
+
         # all other n^-1
         return 1 / config.n_embd
-    
-# ============================================================================
-# All-scaling variants: M, N, N_expert all scale proportionally
-# ============================================================================
 
-class MupAllScale(ScalingConfig):
-    """muP for scaling number of experts.
+
+class MSSPFixedE(MupFixedE):
+    """MSSP for Regime I (fixed-E). Same as MupFixedE except the router is
+    zero-initialized; lr_scale and eps_scale are inherited unchanged.
 
     Layer  | std      | LR       | eps
     ---------------------------------------
     Input  | n^0      | n^0      | n^-1
     ---------------------------------------
-    Router | n^-1/2   | n^-1     | m^-1
+    Hidden | n^-1/2   | n^-1     | n^-1
     ---------------------------------------
-    Exp in | n^-1/2   | n^-1     | n^-1m^-1
+    Router | 0        | n^-1     | n^0
     ---------------------------------------
-    Exp out| n^-1/2   | n^-1     | n^-1m^-1
+    Exp in | n^-1/2   | n^-1     | n^-1
     ---------------------------------------
-    Output | n^-1     | n^-1     | n^0
+    Exp out| n^-1/2   | n^-1     | n^-1
+    ---------------------------------------
+    Output | 0        | n^-1     | n^0
     ---------------------------------------
 
-    Last layer initialized to zero.
+    Last layer initialized to zero. Note (paper, Table B.1): a zero router needs
+    some initial randomness in the routing mechanism for top-k routing; with
+    softmoe (top_k == n_exp) this is a non-issue.
     """
 
     @torch.no_grad()
     def init_weight(self, role, param, fan_in, fan_out, config):
-        if role == 'norm':
-            return # keep PyTorch defaults (weights to 1, bias to 0)
-
-        if role == 'embedding':
-            torch.nn.init.normal_(param, mean=0.0, std=0.02)
-            return
-
-        if role == 'output':
+        if role == 'router':
             torch.nn.init.zeros_(param)
             return
-
-        # router & hidden n^-1/2
-        std = (1. / fan_in) ** 0.5
-        torch.nn.init.normal_(param, mean=0.0, std=std)
-
-    def lr_scale(self, role, config):
-        if is_input_like(role):
-            return 1.0
-        # all other n^-1
-        return self.BASE_WIDTH / config.n_embd
-
-    def eps_scale(self, role, config):
-        if role == 'output':
-            return 1.0
-
-        if role == 'router':
-            return 1 / config.n_exp
-
-        if role == 'expert_up' or role == 'expert_down':
-            return (1 / config.n_embd) * (1 / config.n_exp)
-
-        # all other n^-1
-        return 1 / config.n_embd
-
-
-class MupBaselineAllScale(MupAllScale):
-    """Same as MupAllScale but uses the canonical muP readout init (std = 1/N)
-    instead of the zero-init variant. All other scales (LR, eps, forward mults)
-    are inherited unchanged.
-    """
-
-    @torch.no_grad()
-    def init_weight(self, role, param, fan_in, fan_out, config):
-        if role == 'output':
-            torch.nn.init.normal_(param, mean=0.0, std=1.0 / config.n_embd)
-            return
         super().init_weight(role, param, fan_in, fan_out, config)
-
-
+    
 # ============================================================================
-# Bottleneck: M, N scale proportionally, N_expert stays constant
+# Bottleneck (Regime II): M, N scale proportionally, N_expert stays constant
 # ============================================================================
 
-class MupBottleneck(ScalingConfig):
-    """adapted from MuPBottleneckAdamConfigMultfree
+class MSSPBottleneck(ScalingConfig):
+    """MSSP for Regime II (bottleneck): n, m and top-k scale proportionally, the
+    expert hidden width n_e stays fixed (Table 1 in https://arxiv.org/abs/2605.14200).
+    n = n_embd, m = n_exp, n_e = expert hidden width (constant).
+
+    Layer  | std            | LR           | eps
+    -------------------------------------------------
+    Input  | n^0            | n^0          | n^-1
+    -------------------------------------------------
+    Hidden | n^-1/2         | n^-1         | n^-1
+    -------------------------------------------------
+    Router | n^-1/2         | n^-1         | m^-1
+    -------------------------------------------------
+    Exp in | n^-1/2         | n^-1         | m^-1
+    -------------------------------------------------
+    Exp out| m^1/2 n_e^-1/2 | n_e^-1 = n^0 | n^-1m^-1
+    -------------------------------------------------
+    Output | 0              | n^-1         | n^0
+    -------------------------------------------------
+
+    Last layer initialized to zero. The m^1/2 boost of the expert-out init is
+    the MSSP correction in this regime (muP: n_e^-1/2, see MupBottleneck).
     """
 
     @torch.no_grad()
@@ -382,17 +369,29 @@ class MupBottleneck(ScalingConfig):
             return 1.0
 
         # hidden
-        return 1 / config.n_embd  # epsilon in anderen layern ist einfach: output layer N**0, else N**(-1)
+        return 1 / config.n_embd  # hidden (incl. norm): n^-1
 
 
-class MupBottleneckNoExpertDownInit(MupBottleneck):
-    """Like MupBottleneck but expert_down init uses standard 1/sqrt(fan_in)
-    (no n_exp factor). lr_scale and eps_scale are inherited unchanged.
+class MupBottleneck(MSSPBottleneck):
+    """muP for Regime II (bottleneck). Same as MSSPBottleneck except the expert-out
+    init has no m^1/2 boost; lr_scale and eps_scale are inherited unchanged.
 
-    At BASE_WIDTH=256 with n_exp=32, the old init std for expert_down is
-    sqrt(n_exp/fan_in); the new one is sqrt(1/fan_in). Width-256 equivalence
-    with the old config is recovered by setting expert_down_init_mult=sqrt(M)
-    (here sqrt(32) ≈ 5.6569).
+    Layer  | std            | LR           | eps
+    -------------------------------------------------
+    Input  | n^0            | n^0          | n^-1
+    -------------------------------------------------
+    Hidden | n^-1/2         | n^-1         | n^-1
+    -------------------------------------------------
+    Router | n^-1/2         | n^-1         | m^-1
+    -------------------------------------------------
+    Exp in | n^-1/2         | n^-1         | m^-1
+    -------------------------------------------------
+    Exp out| n_e^-1/2       | n_e^-1 = n^0 | n^-1m^-1
+    -------------------------------------------------
+    Output | 0              | n^-1         | n^0
+    -------------------------------------------------
+
+    Last layer initialized to zero.
     """
 
     @torch.no_grad()
@@ -402,7 +401,73 @@ class MupBottleneckNoExpertDownInit(MupBottleneck):
             torch.nn.init.normal_(param, mean=0.0, std=std)
             return
         super().init_weight(role, param, fan_in, fan_out, config)
+    
+# ============================================================================
+# All-scaling (Regime III): M, N, N_expert all scale proportionally
+# ============================================================================
 
+class MupAllScale(ScalingConfig):
+    """muP for Regime III (all-scale): n, n_e, m and top-k all scale proportionally
+    (Table 1 in https://arxiv.org/abs/2605.14200). n = n_embd, m = n_exp,
+    n_e = expert hidden width = moe_ratio * n (so n_e^-1 == n^-1 up to a constant).
+
+    Layer  | std      | LR       | eps
+    ---------------------------------------
+    Input  | n^0      | n^0      | n^-1
+    ---------------------------------------
+    Hidden | n^-1/2   | n^-1     | n^-1
+    ---------------------------------------
+    Router | n^-1/2   | n^-1     | m^-1
+    ---------------------------------------
+    Exp in | n^-1/2   | n^-1     | n^-1m^-1
+    ---------------------------------------
+    Exp out| n^-1/2   | n^-1     | n^-1m^-1
+    ---------------------------------------
+    Output | 0        | n^-1     | n^0
+    ---------------------------------------
+
+    Last layer initialized to zero.
+
+    MSSP in Regime III is this table with the expert weights shared across
+    experts at initialization: use this class with tied_expert_init = True
+    (config/allscale/mssp); there is no separate MSSP class.
+    """
+
+    @torch.no_grad()
+    def init_weight(self, role, param, fan_in, fan_out, config):
+        if role == 'norm':
+            return # keep PyTorch defaults (weights to 1, bias to 0)
+
+        if role == 'embedding':
+            torch.nn.init.normal_(param, mean=0.0, std=0.02)
+            return
+
+        if role == 'output':
+            torch.nn.init.zeros_(param)
+            return
+
+        # router & hidden n^-1/2
+        std = (1. / fan_in) ** 0.5
+        torch.nn.init.normal_(param, mean=0.0, std=std)
+
+    def lr_scale(self, role, config):
+        if is_input_like(role):
+            return 1.0
+        # all other n^-1
+        return self.BASE_WIDTH / config.n_embd
+
+    def eps_scale(self, role, config):
+        if role == 'output':
+            return 1.0
+
+        if role == 'router':
+            return 1 / config.n_exp
+
+        if role == 'expert_up' or role == 'expert_down':
+            return (1 / config.n_embd) * (1 / config.n_exp)
+
+        # all other n^-1
+        return 1 / config.n_embd
 
 # ---------------------------------------------------------------------------
 # Registry
@@ -412,10 +477,10 @@ SCALING_CONFIGS = {
     "standard": StandardScaling,
     "mup_dense": MupDense,
     "mup_fixed_e": MupFixedE,
+    "mssp_fixed_e": MSSPFixedE,
     "mup_allscale": MupAllScale,
-    "mup_baseline_allscale": MupBaselineAllScale,
+    "mssp_bottleneck": MSSPBottleneck,
     "mup_bottleneck": MupBottleneck,
-    "mup_bottleneck_no_expert_down_init": MupBottleneckNoExpertDownInit,
 }
 
 

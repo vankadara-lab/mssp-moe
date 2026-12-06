@@ -9,7 +9,9 @@ reducing routing to a single linear projection + sigmoid.
 import torch
 import torch.nn as nn
 
-from manager import MANAGER
+from monitoring import (compute_distribution_stats, compute_expert_output_stats,
+                        compute_weight_rank_stats, contribution_norms,
+                        parse_monitor_groups, router_output_scale)
 from nano_moe import MLPExperts
 
 
@@ -25,6 +27,16 @@ class SoftMoELayer(nn.Module):
         self.base_top_k = config.base_top_k
         self.router_forward_mult = config.router_forward_mult
         self.use_router_z_loss = config.use_router_z_loss
+        # constant C folded into `weights`; divided back out of the weight stats
+        self.router_output_scale = router_output_scale(config)
+        mon = parse_monitor_groups(config.router_monitor)
+        self.mon_logits = 'logits' in mon
+        self.mon_active_weights = 'active_weights' in mon
+        self.mon_per_expert = 'per_expert' in mon
+        self.mon_contrib_rank = 'per_rank' in mon
+        self.mon_aggregation = 'aggregation' in mon
+        self.mon_weight_rank = self.mon_contrib_rank or self.mon_aggregation
+        self.mon_expert_output = self.mon_contrib_rank or self.mon_aggregation
         # routing: single linear projection (no bias, same as Router.w_g)
         self.w_g = nn.Linear(config.n_embd, config.n_exp, bias=False)
 
@@ -49,20 +61,23 @@ class SoftMoELayer(nn.Module):
             if self.router_forward_mult != 1.0:
                 weights = weights * self.router_forward_mult
 
-            # sigmoid ratio diagnostic
+            # router preference diagnostic: pre-selection distribution over experts
+            # (sums to 1). Soft MoE's routing function is sigmoid, so this is the
+            # normalized sigmoid; the constant moe_scaling/forward multipliers cancel
+            # in the ratio, so using the already-scaled `weights` is equivalent.
             with torch.no_grad():
-                sig_ratio = weights / weights.sum(dim=-1, keepdim=True)
-                MANAGER.add_sigmoid_ratio(sig_ratio.mean(dim=(0, 1)))
+                if self.mon_per_expert:
+                    router_pref = (weights / weights.sum(dim=-1, keepdim=True)).mean(dim=(0, 1))
+
+                # logit / weight distributions are built below via the shared
+                # monitoring functions; only the entry count is needed here
+                logit_count = num_tokens * self.n_exp  # python int (static)
 
             # router z-loss
+            z_loss = None
             if self.use_router_z_loss:
                 z_loss = torch.mean(torch.logsumexp(logits, dim=-1) ** 2.0)
-                MANAGER.add_router_z_loss(z_loss)
 
-            # router weight extremes
-            with torch.no_grad():
-                w_flat = weights.view(-1)
-                MANAGER.add_router_weight_extremes(w_flat.max(), w_flat.min())
 
         # all tokens → all experts via BMM (expand is a zero-copy view)
         x_flat = x.view(num_tokens, n_embd)
@@ -73,14 +88,30 @@ class SoftMoELayer(nn.Module):
         w = weights.view(num_tokens, self.n_exp).t().unsqueeze(-1)  # [n_exp, num_tokens, 1]
         output = (w * exp_out).sum(dim=0)  # [num_tokens, n_embd]
 
-        # output L2 diagnostic
+        # diagnostics (returned as plain tensors; cloned out by the eager training loop)
         with torch.no_grad():
-            MANAGER.add_output_l2(torch.linalg.vector_norm(output, ord=2))
-
-        # expert stats: every expert gets every token
-        with torch.no_grad():
-            avg_w = weights.view(num_tokens, self.n_exp).mean(dim=0)
+            # expert stats: every expert gets every token, so the activation count is
+            # num_tokens per expert and weight_sum is the raw sum over tokens (the
+            # aggregator divides by the pooled activation count).
+            # every weight is "active" in soft MoE, so the distribution covers all of them
+            w_raw = weights.view(num_tokens, self.n_exp) / self.router_output_scale
+            weight_sum = w_raw.sum(dim=0) if self.mon_per_expert else None
             used = torch.full((self.n_exp,), float(num_tokens), device=x.device)
-            MANAGER.add_expert_stats(used, num_tokens, self.top_k, avg_w)
 
-        return output.view(B, T, n_embd)
+        diag = {'num_tokens': num_tokens}
+        if self.mon_per_expert:
+            diag |= {'used_capacity': used, 'weight_sum': weight_sum,
+                     'router_pref': router_pref}
+        if self.mon_logits:
+            diag |= compute_distribution_stats('logit', logits, count=logit_count)
+        if self.mon_active_weights:
+            diag |= compute_distribution_stats('aweight', w_raw)
+        # every token goes to every expert, so both rank profiles span all n_exp
+        if self.mon_weight_rank:
+            diag |= compute_weight_rank_stats(w_raw.t())
+        if self.mon_expert_output:
+            diag |= compute_expert_output_stats(
+                output, contribution_norms(w.squeeze(-1), exp_out), self.top_k,
+                want_rank=self.mon_contrib_rank, want_aggregation=self.mon_aggregation)
+        # soft MoE has no load-balancing aux loss (every token routes to every expert)
+        return output.view(B, T, n_embd), None, z_loss, diag

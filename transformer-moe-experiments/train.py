@@ -3,7 +3,7 @@ This training script can be run both on a single gpu in debug mode,
 and also in a larger training run with distributed data parallel (ddp).
 
 To run on a single GPU, example:
-$ python train.py --batch_size=32 --compile=False
+$ python train.py --micro_batch_size=32 --compile=False
 
 To run with DDP on 4 gpus on 1 node, example:
 $ torchrun --standalone --nproc_per_node=4 train.py
@@ -18,8 +18,6 @@ $ torchrun --nproc_per_node=8 --nnodes=2 --node_rank=1 --master_addr=123.456.123
 
 import os
 import sys
-# os.environ['NCCL_P2P_DISABLE'] = '1'
-# os.environ['NCCL_IGNORE_DISABLED_P2P'] = '1'
 import time
 import math
 import pickle
@@ -33,33 +31,38 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
 from model import GPTConfig, GPT
-from manager import MANAGER
-from report import build_training_report
-from scaling import classify_parameter
+from monitoring import parse_monitor_groups
+from router import MANAGER
 
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
 # I/O
 out_dir = 'out'
-eval_interval = 1000
+eval_interval = -1 # steps between val evals; <= 0 (the default) disables periodic eval -> only the single end-of-run eval runs; set > 0 to eval every N steps
 log_interval = 1
-eval_batches = 200
+# Validation-set size is specified directly in TOKENS, so it is independent of
+# gradient_accumulation_steps (see estimate_loss). The eval loop consumes whole
+# batches of (micro_batch_size * sequence_length) tokens, so eval_tokens should be
+# a multiple of that (otherwise n_iters floors and the actual coverage is slightly
+# below eval_tokens; the startup log reports it).
+# 200*1024*1024 = 209,715,200 (204,800 seqs ≈ 200M, ~89% of the dolma3 val set) is
+# a clean multiple of (b * sequence_length) for every power-of-2 batch b up to 2048.
+eval_tokens = 200 * 1024 * 1024
 eval_only = False # if True, script exits right after the first eval
 always_save_checkpoint = True # if True, always save a checkpoint after each eval
-only_logs = False # if True, skip checkpoint saving (only wandb logs, near-zero disk usage)
-init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
+init_from = 'scratch' # 'scratch' or 'resume'
 seed = 1337
 
 # wandb logging
-wandb_log = True # False # disabled by default
-wandb_entity = 'mup_limitations'
+wandb_log = True
+wandb_entity = None # your wandb entity (None = your default entity)
 wandb_project = 'moe-scaling'
 wandb_run_name = 'nanomoe'
 
 # data
 dataset = 'dolma3_mix-150B-1025'
 gradient_accumulation_steps = 5 * 8 # used to simulate larger batch sizes
-batch_size = 12 # if gradient_accumulation_steps > 1, this is the micro-batch size
+micro_batch_size = 12 # micro-batch size: sequences per forward pass (renamed from batch_size)
 sequence_length = 1024
 data_seed = 42 # seed for data shuffling (separate from model init seed)
 
@@ -71,12 +74,13 @@ dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
 attn_bias = False # separate bias toggle for attention c_attn and c_proj
 weight_tying = False # tie wte and lm_head weights
+use_final_ln = True # apply RMSNorm to residual stream before the LM head
 
 # moe
 # -- core
 n_exp = 1 # if n_exp = 1 we just use regular MLP layers
 top_k = 2
-routing_fn = "softmax"  # "softmax" or "sigmoid" for expert weight computation
+routing_fn = "sigmoid"  # "softmax" or "sigmoid" for expert weight computation
 moe_implementation = "nanomoe"  # "nanomoe" (batched BMM) or "monitor" (per-expert modules)
 mlp_ratio = 4  # dense MLP hidden dim = mlp_ratio * n_embd
 moe_ratio = 4  # expert MLP hidden dim = moe_ratio * n_embd
@@ -86,6 +90,8 @@ n_dense_layers_before_moe = 0
 # -- auxiliary loss
 use_aux_loss = False
 aux_loss_weight = 0.01   # 0.01 as in https://arxiv.org/pdf/2101.03961
+aux_loss_n_exp_power = 1.0  # aux loss is scaled by n_exp**power; 1 = standard (x n_exp), -1 = divide by n_exp, 0 = raw sum
+aux_loss_type = "switch"  # "switch" or "deepseek" (DeepSeek-V3 normalized scores, ignores aux_loss_n_exp_power)
 # -- router z-loss
 use_router_z_loss = False
 router_z_loss_weight = 0.001 # mentioned as default choice here: https://cameronrwolfe.substack.com/p/nano-moe
@@ -98,6 +104,9 @@ eval_capacity = 2.0
 min_capacity = 4
 # -- special init/routing
 fixed_router = False  # freeze router weights (uniform routing)
+use_expert_bias = False  # QB per-expert routing bias, updated by a controller after each step
+router_monitor = "all"  # router diagnostics to compute/log: "all", "none", or a comma-separated
+                        # subset of logits,active_weights,aggregation,per_expert,per_rank,expert_bias,load
 tied_expert_init = False  # initialize all experts identically (copy expert 0)
 # -- memory
 gradient_checkpointing = False  # trade compute for memory by recomputing block activations
@@ -107,8 +116,11 @@ gradient_checkpointing = False  # trade compute for memory by recomputing block 
 scaling = "standard"  # scaling config (see scaling.py)
 moe_scaling_alpha = 0.0  # scale routing weights by (base_top_k / top_k)^alpha (0 = no-op)
 base_top_k = 1  # reference top_k for moe_scaling_alpha
+depth_scaling = False  # multiply each residual branch output by base_depth/n_layer
+base_depth = 8         # reference depth for depth_scaling (LR transfers from this depth)
 # -- forward-pass multipliers
 input_forward_mult = 1.0
+attn_forward_mult = 1.0
 dense_hidden_forward_mult = 1.0
 expert_hidden_forward_mult = 1.0
 output_forward_mult = 1.0
@@ -136,11 +148,17 @@ input_init_mult = 1.0
 output_init_mult = 1.0
 
 # optimizer
-optimizer_type = "adamw"  # "adamw" or "sgd"
+optimizer_type = "adamw"  # "adamw", "sgd", or "muon" (Muon for hidden/expert/router matrices, AdamW for the rest)
+muon_lr = None  # base LR of the Muon matrices (each scaled by sqrt(fan_out/fan_in)); None = learning_rate
+# Muon defaults follow NVIDIA Emerging-Optimizers' Muon
+muon_momentum = 0.9  # EMA momentum
+muon_nesterov = False
+muon_ns_steps = 8  # Newton-Schulz iterations
+muon_ns_coefficients = "polar_express"  # "polar_express" or "simple" (Keller Jordan's reference)
 learning_rate = 6e-4 # max learning rate
 max_steps = 600000 # total number of training steps (used for LR schedule)
-stop_at = None # stop training at this step (None = use max_steps)
 weight_decay = 1e-1
+weight_decay_mode = "coupled"  # "coupled": decay weight_decay * lr_t; "independent": weight_decay * lr_t / lr_max (see GPT.configure_optimizers)
 beta1 = 0.9
 beta2 = 0.95
 eps = 1e-8
@@ -167,16 +185,17 @@ monitor_modules_regex = '|'.join([
     r'lm_head',
 ])
 reference_model = False
+hagg_decomposition = False  # 4-way decomp of the aggregated MoE output h^agg at every eval; requires monitor=True and reference_model=True
 
 # system
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else ('float32' if not torch.cuda.is_available() else 'float16')
 compile = False # use PyTorch 2.0 to compile the model to be faster
-compile_mode = "default" # torch.compile mode: "default", "reduce-overhead", "max-autotune"
 num_threads = 0 # number of CPU threads (0 = use PyTorch default)
 # -----------------------------------------------------------------------------
 config_keys = [k for k,v in globals().items() if not k.startswith('_') and isinstance(v, (int, float, bool, str, type(None)))]
 exec(open('configurator.py').read()) # overrides from command line or config file
+
 if min_lr is None:
     min_lr = 0.1 * learning_rate
 config = {k: globals()[k] for k in config_keys} # will be useful for logging
@@ -212,10 +231,13 @@ else:
     master_process = True
     seed_offset = 0
     ddp_world_size = 1
-tokens_per_step = gradient_accumulation_steps * ddp_world_size * batch_size * sequence_length
+tokens_per_step = gradient_accumulation_steps * ddp_world_size * micro_batch_size * sequence_length
 print(f"tokens per step will be: {tokens_per_step:,}")
+_eval_iters = max(1, eval_tokens // (micro_batch_size * sequence_length))
+print(f"eval set: {_eval_iters * micro_batch_size * sequence_length:,} tokens/split per eval "
+      f"({_eval_iters:,} forward passes at micro_batch_size={micro_batch_size})")
 
-if master_process and not only_logs:
+if master_process:
     os.makedirs(out_dir, exist_ok=True)
 torch.manual_seed(seed + seed_offset)
 torch.backends.cuda.matmul.allow_tf32 = True # allow tf32 on matmul
@@ -227,8 +249,7 @@ ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torc
 ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
 # poor man's data loader
-_script_dir = os.path.dirname(os.path.abspath(__file__))
-data_dir = os.path.join(_script_dir, 'data', dataset)
+data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', dataset)
 
 class DataLoader:
     """Epoch-based sequential sampler: non-overlapping chunks, reshuffled each epoch."""
@@ -281,10 +302,10 @@ def to_device(x, y):
         return x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
     return x.to(device), y.to(device)
 
-train_loader = DataLoader(os.path.join(data_dir, 'train.bin'), batch_size, sequence_length,
+train_loader = DataLoader(os.path.join(data_dir, 'train.bin'), micro_batch_size, sequence_length,
                           rank=ddp_rank if ddp else 0, world_size=ddp_world_size, seed=data_seed)
-val_loader = DataLoader(os.path.join(data_dir, 'val.bin'), batch_size, sequence_length,
-                        rank=ddp_rank if ddp else 0, world_size=ddp_world_size, seed=data_seed + 1)
+# Note: eval loaders are created inside estimate_loss() (they use micro_batch_size
+# and read a fixed token budget, independent of the training micro_batch_size).
 
 # init these up here, can override if init_from='resume' (i.e. from a checkpoint)
 step = 0
@@ -301,9 +322,10 @@ if os.path.exists(meta_path):
 
 # model init
 model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, sequence_length=sequence_length,
-                  bias=bias, attn_bias=attn_bias, weight_tying=weight_tying, vocab_size=None, n_exp=n_exp, top_k=top_k,
+                  bias=bias, attn_bias=attn_bias, weight_tying=weight_tying, use_final_ln=use_final_ln, vocab_size=None, n_exp=n_exp, top_k=top_k,
                   use_aux_loss=use_aux_loss, use_router_z_loss=use_router_z_loss,
                   use_noisy_top_k=use_noisy_top_k, aux_loss_weight=aux_loss_weight,
+                  aux_loss_n_exp_power=aux_loss_n_exp_power, aux_loss_type=aux_loss_type,
                   router_z_loss_weight=router_z_loss_weight, drop_tokens=drop_tokens,
                   train_capacity=train_capacity,
                   eval_capacity=eval_capacity, min_capacity=min_capacity, stride=stride,
@@ -314,10 +336,13 @@ model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, sequence_length
                   base_top_k=base_top_k,
                   moe_implementation=moe_implementation,
                   fixed_router=fixed_router,
+                  use_expert_bias=use_expert_bias,
+                  router_monitor=router_monitor,
                   mlp_ratio=mlp_ratio,
                   moe_ratio=moe_ratio,
                   gradient_checkpointing=gradient_checkpointing,
                   input_forward_mult=input_forward_mult,
+                  attn_forward_mult=attn_forward_mult,
                   dense_hidden_forward_mult=dense_hidden_forward_mult,
                   expert_hidden_forward_mult=expert_hidden_forward_mult,
                   output_forward_mult=output_forward_mult,
@@ -340,7 +365,9 @@ model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, sequence_length
                   router_init_mult=router_init_mult,
                   input_init_mult=input_init_mult,
                   output_init_mult=output_init_mult,
-                  tied_expert_init=tied_expert_init) # start with model_args from command line
+                  tied_expert_init=tied_expert_init,
+                  depth_scaling=depth_scaling,
+                  base_depth=base_depth) # start with model_args from command line
 print('\n\n')
 print(model_args)
 print('\n\n')
@@ -354,7 +381,6 @@ if init_from == 'scratch':
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
 elif init_from == 'resume':
-    assert not only_logs, "Cannot resume training with only_logs=True (no checkpoint to resume from)"
     print(f"Resuming training from {out_dir}")
     # resume training from a checkpoint.
     ckpt_path = os.path.join(out_dir, 'ckpt.pt')
@@ -378,19 +404,8 @@ elif init_from == 'resume':
     step = checkpoint['step']
     best_val_loss = checkpoint['best_val_loss']
     train_loader.advance_to_step(step, gradient_accumulation_steps)
-elif init_from.startswith('gpt2'):
-    print(f"Initializing from OpenAI GPT-2 weights: {init_from}")
-    # initialize from OpenAI GPT-2 weights
-    override_args = dict(dropout=dropout)
-    model = GPT.from_pretrained(init_from, override_args)
-    # read off the created config params, so we can store them into checkpoint correctly
-    for k in ['n_layer', 'n_head', 'n_embd', 'sequence_length', 'bias', 'vocab_size']:
-        model_args[k] = getattr(model.config, k)
-# crop down the model block size if desired, using model surgery
-if sequence_length < model.config.sequence_length:
-    model.crop_sequence_length(sequence_length)
-    model_args['sequence_length'] = sequence_length # so that the checkpoint will have the right value
 model.to(device)
+_monitor_groups = parse_monitor_groups(router_monitor)  # validated at startup
 n_moe_layers = sum(1 for i in range(n_layer) if i >= n_dense_layers_before_moe and (i % stride) == (stride - 1)) if n_exp > 1 else 0
 
 training_monitor = None
@@ -422,43 +437,68 @@ if monitor:
         training_monitor.set_reference_module(_reference_model)
         coordinate_check = RefinedCoordinateCheck(training_monitor)
 
+_hagg_batches = None
+if hagg_decomposition:
+    assert monitor and reference_model, "hagg_decomposition requires monitor=True and reference_model=True"
+    from expert_decomposition import compute_hagg_decomposition
+    _hagg_loader = DataLoader(os.path.join(data_dir, 'val.bin'), micro_batch_size, sequence_length,
+                              rank=0, world_size=1, seed=data_seed + 2)
+    # Fixed eval batch of (gradient_accumulation_steps * micro_batch_size) sequences,
+    # loaded as gradient_accumulation_steps micro-batch chunks. Decomp value reflects
+    # the same token budget regardless of micro_batch_size, so per-step noise no longer
+    # scales with mbs (smaller mbs just means more chunks per eval, not fewer tokens).
+    _hagg_batches = [to_device(*_hagg_loader.next_batch())
+                     for _ in range(gradient_accumulation_steps)]
+    _hagg_total_tokens = gradient_accumulation_steps * micro_batch_size * sequence_length
+    print(f"h^agg decomposition: pre-loaded fixed coord-check batch "
+          f"({gradient_accumulation_steps} x {micro_batch_size} x {sequence_length} "
+          f"= {_hagg_total_tokens:,} tokens, seed={data_seed + 2})")
+
 # initialize a GradScaler. If enabled=False scaler is a no-op
 scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
-optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type, eps=eps, optimizer_type=optimizer_type)
+optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type, eps=eps, optimizer_type=optimizer_type,
+                                       muon_lr=muon_lr, muon_momentum=muon_momentum,
+                                       muon_nesterov=muon_nesterov, muon_ns_steps=muon_ns_steps,
+                                       muon_ns_coefficients=muon_ns_coefficients,
+                                       weight_decay_mode=weight_decay_mode)
 if init_from == 'resume':
     optimizer.load_state_dict(checkpoint['optimizer'])
 checkpoint = None # free up memory
 
 # compile the model
 if compile:
-    print(f"compiling the model with mode={compile_mode!r}... (takes a ~minute)")
-    unoptimized_model = model
-    model = torch.compile(model, mode=compile_mode) # requires PyTorch 2.0
+    print("compiling the model... (takes a ~minute)")
+    model = torch.compile(model) # requires PyTorch 2.0
 
 # wrap model into DDP container
 if ddp:
     model = DDP(model, device_ids=[ddp_local_rank], find_unused_parameters=True)
 
-# helps estimate an arbitrarily accurate loss over either split using many batches
+# Estimate val loss over a fixed TOKEN budget (eval_tokens), independent of the
+# training micro_batch_size / gradient_accumulation_steps. The eval set is the
+# first `eval_tokens // sequence_length` sequences of the (data_seed+1)-permuted
+# val split, read contiguously (rank=0, world_size=1, since eval runs on the
+# master process only). The train side is covered by the running per-step
+# train/loss, so we don't pay a second full pass over train.bin here.
 @torch.no_grad()
 def estimate_loss():
-    out = {}
     model.eval()
-    eval_train_loader = DataLoader(os.path.join(data_dir, 'train.bin'), batch_size, sequence_length,
-                                   rank=ddp_rank if ddp else 0, world_size=ddp_world_size, seed=data_seed + 2)
-    val_loader.reset()
-    for split, loader in [('train', eval_train_loader), ('val', val_loader)]:
-        losses = torch.zeros(eval_batches)
-        for k in range(eval_batches):
-            X, Y = to_device(*loader.next_batch())
-            with ctx:
-                _, ce_loss, _, _, _ = model(X, Y)
-            losses[k] = ce_loss.item()
-        out[split] = losses.mean()
+    n_iters = max(1, eval_tokens // (micro_batch_size * sequence_length))
+    loader = DataLoader(os.path.join(data_dir, 'val.bin'), micro_batch_size, sequence_length,
+                        rank=0, world_size=1, seed=data_seed + 1)
+    losses = torch.zeros(n_iters)
+    # eval runs on the master only, so bypass the DDP wrapper: its forward can
+    # broadcast buffers, a collective the other ranks never join
+    eval_model = model.module if ddp else model
+    for k in range(n_iters):
+        X, Y = to_device(*loader.next_batch())
+        with ctx:
+            _, ce_loss, _, _, _, _ = eval_model(X, Y)
+        losses[k] = ce_loss.item()  # each micro-batch is micro_batch_size*seqlen tokens -> equal-weight mean
     model.train()
-    return out
+    return losses.mean()
 
 # learning rate decay scheduler (cosine with warmup)
 def get_lr(it):
@@ -477,27 +517,25 @@ def get_lr(it):
 # logging
 if wandb_log and master_process:
     import wandb
-    slurm_job_id = os.environ.get('SLURM_JOB_ID')
-    wandb.init(entity=wandb_entity, project=wandb_project, name=wandb_run_name, config={**config, **({"slurm_job_id": slurm_job_id} if slurm_job_id else {})})
+    wandb.init(entity=wandb_entity, project=wandb_project, name=wandb_run_name, config=config)
 
 # training loop
 X, Y = to_device(*train_loader.next_batch()) # fetch the very first batch
 t0 = time.time()
-local_step = 0 # number of steps in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
-if master_process:
-    print(build_training_report(raw_model, config))
-    # log per-parameter initialization stats and learning rates to wandb
-    if wandb_log:
-        init_log = {}
-        for name, p in raw_model.named_parameters():
-            role = classify_parameter(name)
-            lr_s = raw_model.scaling.lr_scale(role, raw_model.config)
-            lr_s *= raw_model._role_lr_mult(role)
-            init_log[f"initialization/{name}_mean"] = p.mean().item()
-            init_log[f"initialization/{name}_std"] = p.std().item()
-            init_log[f"learning_rates/{name}"] = learning_rate * lr_s
-        wandb.log(init_log, step=0)
+
+# log per-parameter initialization stats and learning rates to wandb
+if master_process and wandb_log:
+    init_log = {}
+    # each tensor's lr_scale from its optimizer group (Muon tensors scale their update by shape_scale)
+    lr_scale_of = {id(p): g.get('lr_scale', 1.0) * g.get('shape_scale', 1.0)
+                   for g in optimizer.param_groups for p in g['params']}
+    for name, p in raw_model.named_parameters():
+        init_log[f"initialization/{name}_mean"] = p.mean().item()
+        init_log[f"initialization/{name}_std"] = p.std().item()
+        init_log[f"learning_rates/{name}"] = learning_rate * lr_scale_of.get(id(p), 1.0)
+    wandb.log(init_log, step=0)
+
 while True:
 
     # determine and set the learning rate for this step
@@ -506,18 +544,29 @@ while True:
         param_group['lr'] = lr * param_group.get('lr_scale', 1.0)
 
     # evaluate the loss on train/val sets and write checkpoints
-    if step % eval_interval == 0 and master_process:
-        losses = estimate_loss()
-        print(f"step {step}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+    if eval_interval > 0 and step > 0 and step % eval_interval == 0 and master_process:
+        val_loss = estimate_loss()
+        print(f"step {step}: val loss {val_loss:.4f}")
         if wandb_log:
             wandb.log({
                 "step": step,
-                "train/loss": losses['train'],
-                "val/loss": losses['val'],
+                "val/loss": val_loss,
                 "train/lr": lr,
             }, step=step)
-        if not only_logs and (losses['val'] < best_val_loss or always_save_checkpoint):
-            best_val_loss = losses['val']
+        if hagg_decomposition and _hagg_batches is not None:
+            # no_monitor: these diagnostic forwards run before begin_step() with the
+            # module monitor's always-on activation hooks still registered; suppress
+            # them so the extra passes are never recorded / misattributed to a step.
+            with ctx, training_monitor.no_monitor():
+                decomp = compute_hagg_decomposition(raw_model, _reference_model, _hagg_batches)
+            decomp_log = {}
+            for i, d in enumerate(decomp):
+                for k, v in d.items():
+                    decomp_log[f"decomp/layer_{i}/{k}"] = v
+            if wandb_log and decomp_log:
+                wandb.log(decomp_log, step=step)
+        if val_loss < best_val_loss or always_save_checkpoint:
+            best_val_loss = val_loss
             if step > 0:
                 checkpoint = {
                     'model': raw_model.state_dict(),
@@ -539,9 +588,11 @@ while True:
     # and using the GradScaler if data type is float16
     if n_exp > 1:
         MANAGER.reset_expert_stats()
-        MANAGER.reset_output_l2()
-        MANAGER.reset_router_weight_extremes()
-        MANAGER.reset_sigmoid_ratio()
+        MANAGER.reset_output_rms()
+        MANAGER.reset_distribution_stats()
+        MANAGER.reset_mean_stats()
+        if use_expert_bias:
+            MANAGER.reset_beta()
     # loss accumulators for logging (on device to avoid GPU sync per micro-batch)
     ce_loss_accum = torch.tensor(0.0, device=device)
     total_loss_accum = torch.tensor(0.0, device=device)
@@ -551,7 +602,7 @@ while True:
         if monitor and reference_model:
             with torch.no_grad():
                 with ctx:
-                    _, _, _, _, _ = _reference_model(X, Y)
+                    _, _, _, _, _, _ = _reference_model(X, Y)
         if ddp:
             # in DDP training we only need to sync gradients at the last micro step.
             # the official way to do this is with model.no_sync() context manager, but
@@ -559,8 +610,10 @@ while True:
             # looking at the source of that context manager, it just toggles this variable
             model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
         with ctx:
-            logits, ce_loss, total_loss, aux_loss, z_loss = model(X, Y)
+            logits, ce_loss, total_loss, aux_loss, z_loss, diags = model(X, Y)
             total_loss = total_loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
+        if n_exp > 1:
+            MANAGER.append_micro_batch(diags)
         # accumulate losses for logging (detach to avoid graph retention, stay on device)
         ce_loss_accum += ce_loss.detach()
         total_loss_accum += total_loss.detach()
@@ -597,6 +650,15 @@ while True:
     scaler.update()
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
+
+    # QB expert-bias update: once per optimizer step, on ALL ranks (aggregate_beta runs
+    # the DDP collective and returns the identical mean on every rank, so the in-place
+    # bias update keeps buffers in sync).
+    if n_exp > 1 and use_expert_bias:
+        beta_mean = MANAGER.aggregate_beta(ddp_world_size)  # [n_moe_layers, n_exp] or None
+        if beta_mean is not None:
+            for router, bm in zip(raw_model.moe_routers(), beta_mean):
+                router.update_expert_bias(bm)
 
     if monitor:
         training_monitor.end_step()
@@ -645,45 +707,77 @@ while True:
             if use_router_z_loss:
                 log_dict["train/z_loss"] = (z_loss_accum / gradient_accumulation_steps).item()
             if n_exp > 1:
+                # each block is a no-op when its group is disabled: the aggregators
+                # return [] for statistics that were never computed
                 token_stats, weight_stats = MANAGER.aggregate_expert_stats(n_moe_layers)
                 for layer_idx in range(len(token_stats)):
                     for exp_idx in range(len(token_stats[layer_idx])):
-                        log_dict[f"moe_tokens/layer{layer_idx}/expert{exp_idx}"] = token_stats[layer_idx][exp_idx].item()
-                        log_dict[f"moe_weights/layer{layer_idx}/expert{exp_idx}"] = weight_stats[layer_idx][exp_idx].item()
-                    log_dict[f"moe_dropped/layer{layer_idx}"] = 1.0 - token_stats[layer_idx].sum().item() / top_k
-                # output L2 norms
-                l2_stats = MANAGER.aggregate_output_l2(n_moe_layers)
-                for layer_idx, l2 in enumerate(l2_stats):
-                    log_dict[f"moe_output_l2/layer{layer_idx}"] = l2.item()
-                # router weight extremes
-                w_maxes, w_mins = MANAGER.aggregate_router_weight_extremes(n_moe_layers)
-                for layer_idx in range(len(w_maxes)):
-                    log_dict[f"moe_router_weight_max/layer{layer_idx}"] = w_maxes[layer_idx].item()
-                    log_dict[f"moe_router_weight_min/layer{layer_idx}"] = w_mins[layer_idx].item()
-                # sigmoid ratios
-                sig_ratios = MANAGER.aggregate_sigmoid_ratio(n_moe_layers)
-                for layer_idx, ratio in enumerate(sig_ratios):
+                        log_dict[f"router_per_expert/load/layer{layer_idx}/expert{exp_idx}"] = token_stats[layer_idx][exp_idx].item()
+                        log_dict[f"router_per_expert/mean_active_weight/layer{layer_idx}/expert{exp_idx}"] = weight_stats[layer_idx][exp_idx].item()
+                    if drop_tokens and 'load' in _monitor_groups:  # only when capacity-limiting is on
+                        log_dict[f"router_load/dropped_fraction/layer{layer_idx}"] = 1.0 - token_stats[layer_idx].sum().item() / top_k
+                # MoE output RMS (per-element; batch/width invariant)
+                rms_stats = MANAGER.aggregate_output_rms(n_moe_layers)
+                for layer_idx, rms in enumerate(rms_stats):
+                    log_dict[f"router_aggregation/rms/layer{layer_idx}"] = rms.item()
+                # router logits (all token x expert pairs) and active routing weights
+                # (selected pairs only), same five-number distribution summary each
+                for prefix, wandb_ns in (('logit', 'router_logits'),
+                                         ('aweight', 'router_active_weights')):
+                    for layer_idx, st in enumerate(MANAGER.aggregate_distribution_stats(prefix, n_moe_layers)):
+                        for stat_key in ('mean', 'min', 'max', 'std', 'kurtosis'):
+                            log_dict[f"{wandb_ns}/{stat_key}/layer{layer_idx}"] = st[stat_key]
+                # per-expert series (layer x expert) all live under router_per_expert
+                prefs = MANAGER.aggregate_mean_stat('router_pref', n_moe_layers)
+                for layer_idx, ratio in enumerate(prefs):
                     for exp_idx in range(len(ratio)):
-                        log_dict[f"moe_sigmoid_ratio/layer{layer_idx}/expert{exp_idx}"] = ratio[exp_idx].item()
+                        log_dict[f"router_per_expert/mean_logit_preference/layer{layer_idx}/expert{exp_idx}"] = ratio[exp_idx].item()
+                # High-cardinality series (layer x rank) live under router_per_rank so
+                # they do not swamp the scalar families in the wandb sidebar.
+                # Both are means over tokens of the r-th ranked value, hence mean_*:
+                # mean_weight is the raw gate (C divided out), mean_contribution is
+                # ||w*E||, the real magnitude (includes C).
+                for stat_name, wandb_key in (('weight_by_rank', 'router_per_rank/mean_weight'),
+                                             ('contribution_by_rank', 'router_per_rank/mean_contribution')):
+                    for layer_idx, rank_profile in enumerate(MANAGER.aggregate_mean_stat(stat_name, n_moe_layers)):
+                        for rank_idx in range(len(rank_profile)):
+                            log_dict[f"{wandb_key}/layer{layer_idx}/rank{rank_idx}"] = rank_profile[rank_idx].item()
+                for stat_name, wandb_key in (('n_eff_weight', 'router_aggregation/n_eff_by_weight'),
+                                             ('n_eff_contribution', 'router_aggregation/n_eff_by_contribution'),
+                                             ('alignment_ratio', 'router_aggregation/alignment_ratio')):
+                    for layer_idx, stat_val in enumerate(MANAGER.aggregate_mean_stat(stat_name, n_moe_layers)):
+                        log_dict[f"{wandb_key}/layer{layer_idx}"] = stat_val.item()
+                # expert-bias (QB) distribution per layer, all under the single
+                # expert_bias namespace. Read straight off the router buffers: this is a
+                # persistent buffer updated once per optimizer step, not a per-micro-batch
+                # stat, so it needs no aggregation.
+                if use_expert_bias and 'expert_bias' in _monitor_groups:
+                    for layer_idx, router in enumerate(raw_model.moe_routers()):
+                        b = router.expert_bias.detach().float().flatten()  # [n_exp]
+                        log_dict[f"router_expert_bias/mean/layer{layer_idx}"] = b.mean().item()
+                        log_dict[f"router_expert_bias/min/layer{layer_idx}"] = b.min().item()
+                        log_dict[f"router_expert_bias/max/layer{layer_idx}"] = b.max().item()
+                        # population std (unbiased=False): the n_exp biases are the whole
+                        # population, not a sample, and it matches router_logits/std.
+                        # Also well-defined at n_exp == 1 (0 rather than NaN).
+                        log_dict[f"router_expert_bias/std/layer{layer_idx}"] = b.std(unbiased=False).item()
             if monitor:
                 log_dict.update(training_monitor.get_step_metrics())
             wandb.log(log_dict, step=step)
     step += 1
-    local_step += 1
 
     # termination conditions
-    final_step = stop_at if stop_at is not None else max_steps
-    if step > final_step:
+    if step > max_steps:
         break
 
 # final evaluation
 if master_process:
-    losses = estimate_loss()
-    print(f"final step {step}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+    val_loss = estimate_loss()
+    print(f"final step {step}: val loss {val_loss:.4f}")
     if wandb_log:
         wandb.log({
             "step": step,
-            "val/loss": losses['val'],
+            "val/loss": val_loss,
         }, step=step)
 
 if ddp:

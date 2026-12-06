@@ -18,11 +18,15 @@ from torch.nn import RMSNorm
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from manager import MANAGER
+from router import Router
 from nano_moe import NanoMoELayer
 from moe_to_monitor import MonitorMoELayer
 from soft_moe import SoftMoELayer
 from scaling import get_scaling_config, classify_parameter, compute_fans
+from muon import MuonWithAdamW
+
+# roles updated by Muon when optimizer_type == "muon"; embedding, output, norms and biases stay on AdamW
+MUON_ROLES = {'attn_qkv', 'attn_proj', 'mlp_up', 'mlp_down', 'expert_up', 'expert_down', 'router'}
 
 
 def build_rope_cache(seq_len, n_elem, device=None, base=10000, condense_ratio=1):
@@ -63,6 +67,8 @@ class CausalSelfAttention(nn.Module):
             self.attn_scale = scaling_config.attn_scale(head_dim, config)
         else:
             self.attn_scale = None
+        # forward-pass multiplier applied to SDPA output
+        self.attn_forward_mult = config.attn_forward_mult
 
     def forward(self, x, cos, sin):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
@@ -90,6 +96,8 @@ class CausalSelfAttention(nn.Module):
         if self.attn_scale is not None:
             sdpa_kwargs['scale'] = self.attn_scale
         y = torch.nn.functional.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+        if self.attn_forward_mult != 1.0:
+            y = y * self.attn_forward_mult
 
         # re-assemble all head outputs side by side
         y = y.transpose(1, 2).contiguous().view(B, T, C)
@@ -97,226 +105,6 @@ class CausalSelfAttention(nn.Module):
         # output projection
         y = self.c_proj(y)
         return y
-
-class Router(nn.Module):
-
-    def __init__(self, config):
-        super().__init__()
-
-        # router settings
-        self.top_k = config.top_k
-        self.n_exp = config.n_exp
-        assert self.top_k >= 1 and self.top_k <= config.n_exp
-        self.use_noisy_top_k = config.use_noisy_top_k
-        self.drop_tokens = config.drop_tokens
-        self.train_capacity = config.train_capacity
-        self.eval_capacity = config.eval_capacity
-        self.min_capacity = config.min_capacity
-        self.routing_fn = config.routing_fn
-
-        # moe scaling alpha: scale routing weights by (base_top_k / top_k)^alpha
-        self.moe_scaling_alpha = config.moe_scaling_alpha
-        self.base_top_k = config.base_top_k
-        self.router_forward_mult = config.router_forward_mult
-
-        # auxiliary / load balancing loss settings
-        self.use_aux_loss = config.use_aux_loss
-        self.use_router_z_loss = config.use_router_z_loss
-
-        # linear projection for (noisy) softmax gating
-        # no bias is used, see page 4 eq (4) in (https://arxiv.org/abs/1701.06538)
-        self.w_g = nn.Linear(config.n_embd, config.n_exp, bias=False)
-        self.w_noise = nn.Linear(config.n_embd, config.n_exp, bias=False) if self.use_noisy_top_k else None
-    
-    def forward(self, x):
-        # run the router in full precision to avoid instability during training
-        # see discussion on pg. 9 here: https://arxiv.org/abs/2101.03961
-        # setting enabled to False in autocast automatically puts everything in float32
-        device_type = 'cuda' if torch.cuda.is_available() else 'cpu'
-
-        with torch.amp.autocast(device_type=device_type, enabled=False):
-            B, T, _ = x.size()
-            num_tokens = B * T
-
-            # eq (4) in (https://arxiv.org/abs/1701.06538)
-            logits = self.w_g(x)  # [B, T, n_exp]
-            if self.use_noisy_top_k:
-                # optionally add noise into the router
-                noise = F.softplus(self.w_noise(x))
-                noise *= torch.randn_like(noise)
-                logits += noise
-
-            # sigmoid ratio diagnostic: sigmoid(logits) / sum(sigmoid(logits)), averaged over tokens
-            with torch.no_grad():
-                sig = torch.sigmoid(logits)  # [B, T, n_exp]
-                sig_ratio = sig / sig.sum(dim=-1, keepdim=True)  # [B, T, n_exp]
-                sig_ratio = sig_ratio.mean(dim=(0, 1))  # [n_exp]
-                MANAGER.add_sigmoid_ratio(sig_ratio)
-
-            # router z loss, computed on logits (before softmax)
-            # this loss prevents router logits from becoming too large
-            if self.use_router_z_loss:
-                z_loss = self.compute_router_z_loss(logits)
-                MANAGER.add_router_z_loss(z_loss)
-
-            # find top k experts for each token
-            top_k_logits, top_k_indices = logits.topk(self.top_k, dim=-1) # [B, T, k]
-
-            # normalize expert probabilities
-            if self.routing_fn == "softmax":
-                # softmax over top-k: fill non-selected with -inf so softmax zeros them out
-                # Shazeer et al (https://arxiv.org/abs/1701.06538) does only topk
-                # see page 4 eq (3)-(5)
-                router_probs = torch.full_like(logits, float('-inf'))  # [B, T, n_exp]
-                router_probs.scatter_(-1, top_k_indices, top_k_logits)
-                router_probs = F.softmax(router_probs, dim=-1)
-            elif self.routing_fn == "sigmoid":
-                # sigmoid applied independently per selected expert (no normalization)
-                router_probs = torch.zeros_like(logits)  # [B, T, n_exp]
-                router_probs.scatter_(-1, top_k_indices, torch.sigmoid(top_k_logits))
-            else:
-                raise ValueError(f"Unknown routing_fn: {self.routing_fn}")
-
-            # scale routing weights by (base_top_k / top_k)^alpha (no-op when alpha = 0 or top_k == base_top_k)
-            if self.moe_scaling_alpha != 0.0 and self.top_k != self.base_top_k:
-                router_probs = router_probs * (self.base_top_k / self.top_k) ** self.moe_scaling_alpha
-
-            if self.router_forward_mult != 1.0:
-                router_probs = router_probs * self.router_forward_mult
-
-            # compute auxiliary load balancing loss
-            # this loss encourages equal probability assigned to each expert
-            # and equal load balancing of tokens assigned to each expert
-            if self.use_aux_loss:
-                aux_loss = self.compute_aux_loss(router_probs, top_k_indices)
-                MANAGER.add_aux_loss(aux_loss)
-
-            # make a multi-hot mask of chosen experts, size [B, T, n_exp]
-            # entries are 0 if expert not chosen and 1 if expert chosen
-            exp_mask = F.one_hot(top_k_indices, num_classes=self.n_exp)  # [B, T, k, n_exp]
-            exp_mask = exp_mask.view(num_tokens, self.top_k, self.n_exp)  # [B * T, k, n_exp]
-            exp_mask = exp_mask.permute(1, 0, 2) # [k, B * T, n_exp]
-
-            if self.drop_tokens:
-                # --- capacity-based path: drop tokens exceeding expert capacity ---
-                exp_capacity = self.get_capacity(num_tokens)
-
-                # compute cumulative sum of each token over experts, this stores
-                # the index of each token within the batch of each expert
-                # NOTE: cumsum should count all top-1 first, top-2 second, etc.
-                # so that we prioritize top experts when dropping tokens (this is
-                # done by putting k dimension first for the reshape operation)
-                exp_rank = exp_mask.reshape(self.top_k * num_tokens, self.n_exp)  # [k * B * T, n_exp]
-                exp_rank = torch.cumsum(exp_rank, dim=0) - 1  # cumulative sum of expert selections [k * B * T, n_exp]
-                exp_rank = exp_rank.reshape(self.top_k, num_tokens, self.n_exp)  # [k, B * T, n_exp]
-
-                # mask out (set to zero) entries that go beyond expert capacity
-                # compute amount of used capacity by taking a sum over mask
-                exp_mask *= torch.lt(exp_rank, exp_capacity) # [k, B * T, n_exp]
-                used_capacity = torch.sum(exp_mask, dim=(0, 1)) # [n_exp]
-
-                # mask rank to only include tokens that are selected
-                # perform a sum so each row only contains index of token
-                # for the expert that is selected in that row
-                # result is a matrix that contains the position of each token
-                # in the batch of its corresponding expert
-                exp_rank = torch.sum(exp_mask * exp_rank, dim=-1)  # [k, B * T]
-
-                # mask probabilities to only include selected experts
-                router_probs = router_probs.view(num_tokens, self.n_exp)[None, :] # [1, B * T, n_exp]
-                exp_weights = exp_mask * router_probs # [k, B * T, n_exp]
-
-                # track per-expert token counts and average routing weights
-                avg_weights = exp_weights.sum(dim=(0, 1)) / num_tokens  # [n_exp]
-                MANAGER.add_expert_stats(used_capacity, num_tokens, self.top_k, avg_weights)
-
-                # router weight extremes: max/min of active (non-zero) routing weights
-                with torch.no_grad():
-                    active_mask = exp_mask.bool()  # [k, B * T, n_exp]
-                    active_weights = exp_weights[active_mask]
-                    if active_weights.numel() > 0:
-                        MANAGER.add_router_weight_extremes(active_weights.max(), active_weights.min())
-                    else:
-                        zero = torch.tensor(0.0, device=x.device)
-                        MANAGER.add_router_weight_extremes(zero, zero)
-
-                # convert rank into one-hot vectors over the available capacity
-                # stores the position of each token within the capacity of the selected expert
-                exp_rank_sc = F.one_hot(exp_rank, num_classes=exp_capacity) # [k, B * T, exp_capacity]
-
-                # create a vector that stores, for each token, the weight of selected
-                # experts at token's position in the capacity of that expert
-                # size of tensor is [B * T, n_exp, exp_capacity]
-                cb_weight = torch.sum(exp_weights.unsqueeze(3) * exp_rank_sc.unsqueeze(2), dim=0)
-                sec_mask = cb_weight.bool() # binary mask of selected experts for each token
-                return used_capacity, cb_weight, sec_mask
-
-            else:
-                # --- no capacity limit: skip rank encoding entirely ---
-                used_capacity = torch.sum(exp_mask, dim=(0, 1))  # [n_exp]
-
-                router_probs = router_probs.view(num_tokens, self.n_exp)[None, :]  # [1, B*T, n_exp]
-                exp_weights = exp_mask * router_probs  # [k, B*T, n_exp]
-
-                # track per-expert token counts and average routing weights
-                avg_weights = exp_weights.sum(dim=(0, 1)) / num_tokens  # [n_exp]
-                MANAGER.add_expert_stats(used_capacity, num_tokens, self.top_k, avg_weights)
-
-                # router weight extremes: max/min of active (non-zero) routing weights
-                with torch.no_grad():
-                    active_mask = exp_mask.bool()
-                    active_weights = exp_weights[active_mask]
-                    if active_weights.numel() > 0:
-                        MANAGER.add_router_weight_extremes(active_weights.max(), active_weights.min())
-                    else:
-                        zero = torch.tensor(0.0, device=x.device)
-                        MANAGER.add_router_weight_extremes(zero, zero)
-
-                # collapse k dimension, add trivial capacity dim of 1
-                cb_weight = exp_weights.sum(dim=0).unsqueeze(-1)  # [B*T, n_exp, 1]
-                sec_mask = cb_weight.bool()
-                return used_capacity, cb_weight, sec_mask
-    
-    def compute_aux_loss(self, expert_probs: torch.Tensor, indices: torch.Tensor):
-        """
-        Computes Switch Transformer auxiliary loss (https://arxiv.org/abs/2101.03961)
-        See equations (4)-(6) on page 7
-        """
-
-        # equation (5): compute ratio of tokens allocated to each expert
-        # total number of tokens is defined as total tokens in batch * k
-        # (k = 1) for the Switch Transformer
-        with torch.no_grad():
-            one_hot_indices = F.one_hot(indices, num_classes=self.n_exp)  # [B, T, k, n_exp]
-            one_hot_indices = torch.sum(one_hot_indices.float(), dim=2)  # [B, T, n_exp] (sum over k dimension)
-            tokens_per_expert = torch.mean(one_hot_indices.float(), dim=(0, 1))
-
-        # equation (6): compute ratio of router probability allocated to each expert
-        prob_per_expert = torch.mean(expert_probs.float(), dim=(0, 1))
-
-        # equation (4): take a scaled dot product between prob/token allocation vectors
-        # multiply the result by the number of experts
-        return self.n_exp * torch.sum(prob_per_expert * tokens_per_expert)
-    
-    def compute_router_z_loss(self, logits: torch.Tensor):
-        """
-        Computes ST-MoE router z loss (https://arxiv.org/abs/2202.08906)
-        See equation (5) on page 7
-        """
-        z_loss = torch.logsumexp(logits, dim=-1) ** 2.0  # [B, T, n_exp]
-
-        # sum over all tokens and divide by total number of tokens
-        return torch.mean(z_loss)
-
-    def get_capacity(self, tokens_per_batch):
-        # expert capacity is given by (tokens_per_batch / num_experts) * capacity_factor
-        # see eq (3) in Switch Transformer (https://arxiv.org/abs/2101.03961)
-        capacity_factor = self.train_capacity if self.training else self.eval_capacity
-        capacity = math.floor(self.top_k * capacity_factor * tokens_per_batch / self.n_exp)
-        capacity += capacity % 2 # make sure capacity is an even number
-        capacity = max(capacity, self.min_capacity) # use min capacity
-        assert capacity > 0
-        return int(capacity)
 
 class MLP(nn.Module):
     def __init__(self, config):
@@ -345,6 +133,9 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config, scaling_config=scaling_config)
         self.ln_2 = RMSNorm(config.n_embd, eps=config.rms_norm_epsilon, elementwise_affine=config.rms_norm_elementwise_affine)
         self.use_moe = use_moe
+        # depth scaling: scale each residual branch output by base_depth/n_layer so that
+        # the total residual update stays O(1) regardless of depth (depth-muP)
+        self.depth_scale = config.base_depth / config.n_layer if config.depth_scaling else 1.0
         if use_moe:
             if config.moe_implementation == "nanomoe":
                 self.expert_module = NanoMoELayer(config)
@@ -358,12 +149,14 @@ class Block(nn.Module):
             self.mlp = MLP(config)
 
     def forward(self, x, cos, sin):
-        x = x + self.attn(self.ln_1(x), cos, sin)
+        x = x + self.depth_scale * self.attn(self.ln_1(x), cos, sin)
         if self.use_moe:
-            x = x + self.expert_module(self.ln_2(x))
+            moe_out, aux_loss, z_loss, diag = self.expert_module(self.ln_2(x))
+            x = x + self.depth_scale * moe_out
+            return x, (aux_loss, z_loss, diag)
         else:
-            x = x + self.mlp(self.ln_2(x))
-        return x
+            x = x + self.depth_scale * self.mlp(self.ln_2(x))
+            return x, None
 
 @dataclass
 class GPTConfig:
@@ -379,6 +172,7 @@ class GPTConfig:
     rms_norm_epsilon: float | None = None # if None, defaults to torch.finfo(x.dtype).eps
     rms_norm_elementwise_affine: bool = True
     qk_norm: bool = True # apply RMSNorm to q and k in attention
+    use_final_ln: bool = True # apply RMSNorm to residual stream before the LM head
 
     # RoPE configs
     rope_base: int = 10000          # base frequency for RoPE inverse frequencies
@@ -393,6 +187,8 @@ class GPTConfig:
     use_router_z_loss: bool = False # apply router z loss (from ST-MoE)
     use_noisy_top_k: bool = False
     aux_loss_weight: float = 0.01 # default setting from Switch Transformer (see top of page 8)
+    aux_loss_n_exp_power: float = 1.0 # aux loss scaled by n_exp**power (1 = standard x n_exp, -1 = divide, 0 = raw sum)
+    aux_loss_type: str = "switch" # "switch" (sum f_i P_i on the selected gates, x n_exp**power) or "deepseek" (DeepSeek-V3 sequence-wise loss, see Router)
     router_z_loss_weight: float = 0.001 # default setting from ST-MoE (see page 8 eq. 6)
     drop_tokens: bool = True  # enforce expert capacity limit; False = no token dropping
     train_capacity: float = 1.25  # default setting from ST-MoE (see top of page 6)
@@ -400,8 +196,11 @@ class GPTConfig:
     min_capacity: int = 4  # minimum batch size to send to any single expert
     stride: int = 2 # one in every stride layers are converted to an MoE
     n_dense_layers_before_moe: int = 0  # first n layers are always dense, regardless of stride
-    routing_fn: str = "softmax"  # "softmax" or "sigmoid" for expert weight computation
+    routing_fn: str = "sigmoid"  # "softmax" or "sigmoid" for expert weight computation
     fixed_router: bool = False
+    use_expert_bias: bool = False  # QB per-expert routing bias, updated by a controller after each step
+    router_monitor: str = "all"  # which router diagnostics to compute: "all", "none", or a
+                                 # comma-separated subset of monitoring.MONITOR_GROUPS
     moe_ratio: int | float = 4  # expert MLP hidden dim = moe_ratio * n_embd
 
     # gradient checkpointing
@@ -414,6 +213,7 @@ class GPTConfig:
 
     # forward-pass multipliers (for HP tuning, reported under scaling)
     input_forward_mult: float = 1.0
+    attn_forward_mult: float = 1.0
     dense_hidden_forward_mult: float = 1.0
     expert_hidden_forward_mult: float = 1.0
     output_forward_mult: float = 1.0
@@ -440,6 +240,10 @@ class GPTConfig:
     router_init_mult: float = 1.0
     input_init_mult: float = 1.0
     output_init_mult: float = 1.0
+
+    # depth scaling: multiply each residual branch output by base_depth/n_layer
+    depth_scaling: bool = False
+    base_depth: int = 8  # reference depth; LR tuned at this depth transfers to all depths
 
     # tied expert initialization: copy expert 0 weights to all other experts
     tied_expert_init: bool = False
@@ -471,7 +275,8 @@ class GPT(nn.Module):
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
             h = blocks,
-            ln_f = RMSNorm(config.n_embd, eps=config.rms_norm_epsilon, elementwise_affine=config.rms_norm_elementwise_affine),
+            ln_f = (RMSNorm(config.n_embd, eps=config.rms_norm_epsilon, elementwise_affine=config.rms_norm_elementwise_affine)
+                    if config.use_final_ln else nn.Identity()),
         ))
         rope_n_elem = int((config.n_embd // config.n_head) * config.rope_rotary_percentage)
         cos, sin = build_rope_cache(config.sequence_length, rope_n_elem)
@@ -556,6 +361,13 @@ class GPT(nn.Module):
             else:
                 raise ValueError(f"tied_expert_init: unknown MoE layer type {type(moe).__name__}")
 
+    def moe_routers(self):
+        """Routers of the MoE blocks, in the same order that forward() emits moe_diags
+        (and hence the order MANAGER indexes per-layer stats / beta). softmoe blocks
+        have no router and are skipped (QB is a no-op when top_k == n_exp)."""
+        return [b.expert_module.router for b in self.transformer.h
+                if getattr(b, 'use_moe', False) and hasattr(b.expert_module, 'router')]
+
     def forward(self, idx, targets=None):
         device = idx.device
         b, t = idx.size()
@@ -568,15 +380,24 @@ class GPT(nn.Module):
             x = x * self.effective_input_forward_mult
         cos = self.cos[:t]
         sin = self.sin[:t]
+        # gather per-MoE-layer auxiliary/z-loss terms and diagnostic dicts as we go.
+        # blocks return (x, None) when dense or (x, (aux, z, diag)) when MoE; both the
+        # loss terms and the diagnostics are plain tensor outputs (no MANAGER side
+        # effects inside the graph), which keeps forward compile / CUDA-graph friendly.
+        aux_terms, z_terms, moe_diags = [], [], []
         for block in self.transformer.h:
             if self.config.gradient_checkpointing and self.training:
-                x = torch_checkpoint(
+                x, moe_out = torch_checkpoint(
                     block, x, cos, sin,
                     use_reentrant=False,
-                    context_fn=lambda: (nullcontext(), MANAGER.recompute_context()),
                 )
             else:
-                x = block(x, cos, sin)
+                x, moe_out = block(x, cos, sin)
+            if moe_out is not None:
+                aux, z, diag = moe_out
+                aux_terms.append(aux)
+                z_terms.append(z)
+                moe_diags.append(diag)
         x = self.transformer.ln_f(x)
 
         if self.effective_output_forward_mult != 1.0:
@@ -587,24 +408,33 @@ class GPT(nn.Module):
             logits = self.lm_head(x)
             ce_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
 
-            # compute total_loss = ce_loss + weighted aux/z-loss (used for backprop)
+            # compute total_loss = ce_loss + weighted aux/z-loss (used for backprop).
+            # aux/z are summed across MoE layers here, inside forward, so they stay in
+            # the autograd graph (differentiable) under torch.compile.
+            # A layer contributes None when it has no such loss to give: soft MoE has
+            # no auxiliary load-balancing loss, since every token goes to every expert
+            # and there is no load to balance. Skip those rather than summing them, and
+            # leave the loss as None if no layer contributed at all, so that callers can
+            # tell "this loss does not apply here" from "this loss is zero".
             total_loss = ce_loss
             aux_loss = None
             z_loss = None
             if self.config.n_exp > 1 and self.config.use_aux_loss:
-                aux_loss = MANAGER.aggregate_aux_loss()
-                total_loss = total_loss + self.config.aux_loss_weight * aux_loss
-                MANAGER.reset_aux_loss()
+                terms = [t for t in aux_terms if t is not None]
+                if terms:
+                    aux_loss = sum(terms)
+                    total_loss = total_loss + self.config.aux_loss_weight * aux_loss
             if self.config.n_exp > 1 and self.config.use_router_z_loss:
-                z_loss = MANAGER.aggregate_router_z_loss()
-                total_loss = total_loss + self.config.router_z_loss_weight * z_loss
-                MANAGER.reset_router_z_loss()
+                terms = [t for t in z_terms if t is not None]
+                if terms:
+                    z_loss = sum(terms)
+                    total_loss = total_loss + self.config.router_z_loss_weight * z_loss
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
             ce_loss = total_loss = aux_loss = z_loss = None
 
-        return logits, ce_loss, total_loss, aux_loss, z_loss
+        return logits, ce_loss, total_loss, aux_loss, z_loss, moe_diags
 
     def _role_lr_mult(self, role):
         mapping = {
@@ -634,16 +464,52 @@ class GPT(nn.Module):
         }
         return mapping.get(role, 1.0)
 
-    def configure_optimizers(self, weight_decay, learning_rate, betas, device_type, eps=1e-8, optimizer_type="adamw"):
+    def configure_optimizers(self, weight_decay, learning_rate, betas, device_type, eps=1e-8, optimizer_type="adamw",
+                             muon_lr=None, muon_momentum=0.9, muon_nesterov=False, muon_ns_steps=8,
+                             muon_ns_coefficients="polar_express", weight_decay_mode="coupled"):
+        # weight_decay_mode sets the per-step decay p *= 1 - d_t of every tensor:
+        #   "coupled"      d_t = weight_decay * lr_t, lr_t without the per-tensor lr_scale (the Muon LR
+        #                  for Muon matrices), so it scales with the absolute LR but not with width
+        #   "independent"  d_t = weight_decay * lr_t / lr_max, only the schedule shape, so the decay is
+        #                  independent of both the absolute LR and the width
+        assert weight_decay_mode in ("coupled", "independent"), weight_decay_mode
         # role-aware parameter grouping using scaling config
         groups = {}
+        muon_groups = {}
         for name, p in self.named_parameters():
             if not p.requires_grad:
                 continue
             role = classify_parameter(name)
+            if optimizer_type == "muon" and role in MUON_ROLES and p.dim() >= 2:
+                # Muon: lr = muon_lr * sqrt(fan_out / fan_in) per matrix, replacing the
+                # Adam lr_scale and the (Adam-tuned) role lr mults. c_attn is three
+                # stacked [N, N] blocks (q, k, v), each orthogonalized and scaled on its own.
+                # Expressed relative to learning_rate so train.py's schedule applies unchanged.
+                # The shape factor scales the orthogonalized update inside the optimizer (as
+                # Emerging-Optimizers' scale_mode="unit_rms_norm"), so lr_s holds only the Muon LR.
+                splits = 3 if role == 'attn_qkv' else 1
+                fan_in, fan_out = compute_fans(p, role)
+                shape_s = (fan_out / splits / fan_in) ** 0.5
+                lr_s = (muon_lr if muon_lr is not None else learning_rate) / learning_rate
+                # decoupled weight decay tied to the Muon LR, p -= muon_lr_t * weight_decay * p,
+                # as in NVIDIA Emerging-Optimizers Muon (weight_decay_method="decoupled")
+                wd = weight_decay
+                if weight_decay_mode == "independent":
+                    wd = weight_decay / (learning_rate * lr_s)
+                muon_groups.setdefault((wd, lr_s, splits, shape_s), []).append(p)
+                continue
             lr_s = self.scaling.lr_scale(role, self.config)
             lr_s *= self._role_lr_mult(role)
             eps_s = self.scaling.eps_scale(role, self.config)
+            # depth scaling: Adam epsilon for in-block params scales as base_depth/n_layer,
+            # matching the reduced residual branch magnitude at deeper models
+            if self.config.depth_scaling and role in {
+                'attn_qkv', 'attn_proj',
+                'expert_up', 'expert_down',
+                'mlp_up', 'mlp_down',
+                'router',
+            }:
+                eps_s *= self.config.base_depth / self.config.n_layer
             group_eps = eps * eps_s
             # weight decay for all tensors, but we correct for the learning rate scaling so that
             # all tensors have the same effective weight decay NOTE this is important for principled scaling experiments
@@ -651,12 +517,19 @@ class GPT(nn.Module):
             # In this setup, one would likely want to decrease the weight decay value as we increase model size and training time
             # see e.g. https://arxiv.org/pdf/2505.13738? for the role of weight decay in the standard setup
             wd = weight_decay / lr_s
+            if weight_decay_mode == "independent":
+                wd = weight_decay / (learning_rate * lr_s)
             key = (wd, lr_s, group_eps)
             groups.setdefault(key, []).append(p)
 
         optim_groups = [
             {'params': params, 'weight_decay': wd, 'lr_scale': lr_s, 'eps': group_eps}
             for (wd, lr_s, group_eps), params in groups.items()
+        ]
+        optim_groups += [
+            {'params': params, 'weight_decay': wd, 'lr_scale': lr_s, 'use_muon': True, 'splits': splits,
+             'shape_scale': shape_s}
+            for (wd, lr_s, splits, shape_s), params in muon_groups.items()
         ]
         num_param_groups = len(optim_groups)
         total_params = sum(p.numel() for g in optim_groups for p in g['params'])
@@ -678,6 +551,12 @@ class GPT(nn.Module):
             ]
             optimizer = torch.optim.SGD(sgd_groups, lr=learning_rate)
             print("using SGD")
+        elif optimizer_type == "muon":
+            optimizer = MuonWithAdamW(optim_groups, lr=learning_rate, momentum=muon_momentum,
+                                      nesterov=muon_nesterov, ns_steps=muon_ns_steps,
+                                      ns_coefficients=muon_ns_coefficients, betas=betas)
+            n_muon = sum(len(g['params']) for g in optim_groups if g.get('use_muon'))
+            print(f"using Muon for {n_muon} matrices, AdamW for the rest")
         else:
             raise ValueError(f"Unknown optimizer_type: {optimizer_type}")
 
@@ -694,7 +573,7 @@ class GPT(nn.Module):
             # if the sequence context is growing too long we must crop it at sequence_length
             idx_cond = idx if idx.size(1) <= self.config.sequence_length else idx[:, -self.config.sequence_length:]
             # forward the model to get the logits for the index in the sequence
-            logits, _, _, _, _ = self(idx_cond)
+            logits, _, _, _, _, _ = self(idx_cond)
             # pluck the logits at the final step and scale by desired temperature
             logits = logits[:, -1, :] / temperature
             # optionally crop the logits to only the top k options

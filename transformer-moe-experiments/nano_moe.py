@@ -12,7 +12,9 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-from manager import MANAGER
+from monitoring import (compute_expert_output_stats, contribution_norms,
+                        parse_monitor_groups)
+from router import Router
 
 
 class MLPExperts(nn.Module):
@@ -51,15 +53,20 @@ class MLPExperts(nn.Module):
 class NanoMoELayer(nn.Module):
     def __init__(self, config):
         super().__init__()
-        # Import here to avoid circular imports
-        from model import Router
         self.router = Router(config)
         self.experts = MLPExperts(config)
+        mon = parse_monitor_groups(config.router_monitor)
+        # the contribution-norm pass is the most expensive diagnostic here, so skip it
+        # outright unless a group needs it
+        self.mon_contrib_rank = 'per_rank' in mon
+        self.mon_aggregation = 'aggregation' in mon
+        self.mon_expert_output = self.mon_contrib_rank or self.mon_aggregation
+
 
     def forward(self, x):
         B, T, n_embd = x.size()
         num_tokens = B * T
-        used_capacity, cb_weight, sec_mask = self.router(x)
+        used_capacity, cb_weight, sec_mask, aux_loss, z_loss, diag = self.router(x)
 
         # cb_weight: [num_tokens, n_exp, exp_capacity]
         # sec_mask:  [num_tokens, n_exp, exp_capacity] (bool)
@@ -83,7 +90,9 @@ class NanoMoELayer(nn.Module):
         # exp_weight: [n_exp, num_tokens] -> [n_exp, num_tokens, 1]
         output = (exp_weight.unsqueeze(-1) * exp_out).sum(dim=0)  # [num_tokens, n_embd]
 
-        with torch.no_grad():
-            MANAGER.add_output_l2(torch.linalg.vector_norm(output, ord=2))
+        if self.mon_expert_output:
+            diag |= compute_expert_output_stats(
+                output, contribution_norms(exp_weight, exp_out), self.router.top_k,
+                want_rank=self.mon_contrib_rank, want_aggregation=self.mon_aggregation)
 
-        return output.view(B, T, n_embd)
+        return output.view(B, T, n_embd), aux_loss, z_loss, diag

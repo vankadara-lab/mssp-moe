@@ -10,38 +10,67 @@ Setup: see the [top-level README](../README.md).
 
 ```bash
 python data/dolma3_mix-150B-1025/prepare.py
-python train.py config/allscale/sparse/d_model=256.py
+python train.py config/allscale/mssp/sparse/d_model=256.py
 ```
 
 Multi-GPU: `torchrun --standalone --nproc_per_node=N train.py <config>`.
 Overrides: `python train.py <config> --learning_rate=3e-4 --n_exp=8`.
 
-## Architectures
+## Scaling paths and configs
 
-All configs share `n_head = n_embd / 64`, sequence length 1024, AdamW,
-524 288 tokens per optimizer step.
+Configs are organized as `config/<path>/<parameterization>/<routing>/d_model=<N>.py`, with
+`<parameterization>` either `mup` or `mssp` and `<routing>` either `sparse` (top-K, widths 256 to 2048)
+or `soft` (every token to every expert, widths 256 to 2048).
 
-| family | scaling | block pattern | configs |
-|---|---|---|---|
-| allscale-soft | `mup_allscale` | every layer MoE, top_k = n_exp | [`config/allscale/soft/`](config/allscale/soft) |
-| allscale-sparse | `mup_allscale` | every layer MoE, top-k sparse | [`config/allscale/sparse/`](config/allscale/sparse) |
-| bottleneck-soft | `mup_bottleneck` | every layer MoE, many small experts, soft | [`config/bottleneck/soft/`](config/bottleneck/soft) |
-| bottleneck-sparse | `mup_bottleneck` | every layer MoE, many small experts, sparse | [`config/bottleneck/sparse/`](config/bottleneck/sparse) |
-| efficient-bottleneck sparse-with-dense | `mup_bottleneck` | alternating dense MLP + bottleneck MoE | [`config/efficient-bottleneck/sparse-with-dense/`](config/efficient-bottleneck/sparse-with-dense) |
+| path | experts M | active K (sparse) | expert width | μP | MSSP |
+|---|---|---|---|---|---|
+| [`fixede`](config/fixede): few large experts | 8 (fixed) | 4 | N/2 | `mup_fixed_e` | `mssp_fixed_e` |
+| [`bottleneck`](config/bottleneck): many fine-grained experts | N/4 | M/2 | 16 (fixed) | `mup_bottleneck` | `mssp_bottleneck` |
+| [`allscale`](config/allscale): many large experts | N/32 | M/2 | N/2 | `mup_allscale` | `mup_allscale` + `tied_expert_init` |
+
+All configs use 8 layers, `n_head = n_embd / 64`, sequence length 1024, 524 288 tokens per step and
+4768 steps (2.5B tokens) with 1400 warmup steps. The learning rate and the per-role multipliers were tuned
+at width 256 and transfer unchanged to larger widths. For 10B tokens, use `--max_steps=19073` and half the
+config learning rate.
+
+## Load balancing
+
+| method | flags |
+|---|---|
+| QB expert biases (default in the sparse configs) | `use_expert_bias=True` |
+| Switch auxiliary loss | `use_expert_bias=False use_aux_loss=True` |
+| DeepSeek-V3 auxiliary loss on normalized scores | `use_expert_bias=False use_aux_loss=True aux_loss_type=deepseek` |
+
+## Optimizers
+
+AdamW by default. `--optimizer_type=muon` trains all hidden, expert and router matrices with Muon
+(learning rate `muon_lr` times √(fan-out / fan-in) per matrix) and the embedding, output layer and norms
+with AdamW. With `--weight_decay_mode=independent` the weight decay follows only the shape of the learning
+rate schedule, independent of the learning rate and the width.
+
+## Coordinate checks
+
+`--monitor=True --reference_model=True` runs the refined coordinate check of
+`torch_module_monitor` (see `requirements.txt`). Adding `--hagg_decomposition=True`
+decomposes the aggregated output of every MoE layer into its initialization, init-propagating,
+effective-init and effective-propagating terms at every evaluation, logged to wandb as
+`decomp/layer_<i>/{base,propagating,effective,cross}`.
 
 ## Files
 
 | | |
 |---|---|
-| `train.py` | training loop: gradient accumulation, mixed precision, DDP, checkpointing |
-| `model.py` | `GPT` + `Block` + `CausalSelfAttention` + `Router` |
-| `nano_moe.py` | sparse MoE layer — `MLPExperts` with 3D weight tensors + `torch.bmm` |
-| `soft_moe.py` | soft MoE layer — every token → every expert, bypasses `Router` |
-| `moe_to_monitor.py` | per-expert hooks for coordinate-check runs |
-| `scaling.py` | scaling classes (`MupAllScale`, `MupBottleneck`, …) and `classify_parameter` |
-| `manager.py` | global stats singleton used by MoE layers |
+| `train.py` | training loop: gradient accumulation, mixed precision, DDP, checkpointing, QB bias updates |
+| `model.py` | `GPT` + `Block` + `CausalSelfAttention`, optimizer setup (AdamW, SGD, Muon) |
+| `router.py` | top-K router: softmax or sigmoid gates, QB expert biases, auxiliary and z losses |
+| `nano_moe.py` | sparse MoE layer, `MLPExperts` with 3D weight tensors + `torch.bmm` |
+| `soft_moe.py` | soft MoE layer, every token to every expert, bypasses `Router` |
+| `moe_to_monitor.py` | MoE layer with one module per expert, for coordinate-check hooks |
+| `monitoring.py` | global statistics manager used by the MoE layers |
+| `scaling.py` | scaling classes (initialization, learning rates, Adam ε per tensor role) and `classify_parameter` |
+| `muon.py` | Muon with AdamW for the remaining parameters |
+| `expert_decomposition.py` | decomposition of the aggregated MoE output |
 | `configurator.py` | exec's a config file, then applies `--key=value` overrides |
-
 
 ### LLM experiment plots (WandB)
 

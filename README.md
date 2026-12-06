@@ -9,7 +9,7 @@ Code accompanying the paper:
   coordinate checks, parameterization studies, LR / 5D hyperparameter sweeps. See its
   [README](mlp-moe-experiments/README.md).
 - [`transformer-moe-experiments/`](transformer-moe-experiments) — Transformer MoEs trained on
-  OLMo-3 pretraining data (all-scale and bottleneck families, soft and sparse routing). See its
+  OLMo-3 pretraining data (μP and MSSP for three MoE scaling paths, soft and sparse routing). See its
   [README](transformer-moe-experiments/README.md).
 
 ## Setup

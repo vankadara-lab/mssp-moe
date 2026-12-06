@@ -1,0 +1,46 @@
+
+# model
+n_layer = 8
+n_head = 32
+n_embd = 2048
+stride = 1  # full moe
+
+# moe
+moe_implementation = "softmoe"
+n_exp = 64
+top_k = 64
+moe_ratio = 0.5
+routing_fn = "sigmoid"
+
+# total batch size
+sequence_length = 1024
+micro_batch_size = 1
+gradient_accumulation_steps = 512
+
+max_steps = 4768
+warmup_steps = 1400
+
+# scaling
+scaling = "mup_allscale"
+moe_scaling_alpha = 1.0
+tied_expert_init = True
+
+# tuned multipliers
+learning_rate = 4.64159e-03
+attn_forward_mult     = 1.0
+input_lr_mult         = 16
+attn_qkv_lr_mult      = 2
+attn_proj_lr_mult     = 2
+expert_up_lr_mult     = 2
+expert_down_lr_mult   = 128
+router_lr_mult        = 8
+output_lr_mult        = 8
+
+# init mults (global = 1.0)
+input_init_mult       = 1.0
+attn_qkv_init_mult    = 1.0
+attn_proj_init_mult   = 1.0
+expert_up_init_mult   = 1.0
+expert_down_init_mult = 1.0
+router_init_mult      = 1.0
+output_init_mult      = 1.0
