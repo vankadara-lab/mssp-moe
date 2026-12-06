@@ -289,6 +289,8 @@ class GPT(nn.Module):
         # forward-pass scales (compose config multipliers with scaling config methods)
         self.effective_input_forward_mult = config.input_forward_mult * self.scaling.input_embed_scale(config)
         self.effective_output_forward_mult = config.output_forward_mult * self.scaling.output_logit_scale(config)
+        # depth scaling: aux / z losses are averaged over layers, normalized to their sum at base_depth
+        self.depth_loss_scale = config.base_depth / config.n_layer if config.depth_scaling else 1.0
 
         # initialize all weights via the scaling config
         self._apply_init()
@@ -421,11 +423,15 @@ class GPT(nn.Module):
                 terms = [t for t in aux_terms if t is not None]
                 if terms:
                     aux_loss = sum(terms)
+                    if self.depth_loss_scale != 1.0:
+                        aux_loss = aux_loss * self.depth_loss_scale
                     total_loss = total_loss + self.config.aux_loss_weight * aux_loss
             if self.config.n_exp > 1 and self.config.use_router_z_loss:
                 terms = [t for t in z_terms if t is not None]
                 if terms:
                     z_loss = sum(terms)
+                    if self.depth_loss_scale != 1.0:
+                        z_loss = z_loss * self.depth_loss_scale
                     total_loss = total_loss + self.config.router_z_loss_weight * z_loss
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
@@ -499,14 +505,15 @@ class GPT(nn.Module):
             lr_s = self.scaling.lr_scale(role, self.config)
             lr_s *= self._role_lr_mult(role)
             eps_s = self.scaling.eps_scale(role, self.config)
-            # depth scaling: Adam epsilon for in-block params scales as base_depth/n_layer,
-            # matching the reduced residual branch magnitude at deeper models
-            if self.config.depth_scaling and role in {
+            # depth scaling: Adam epsilon for in-block params (incl. the pre-LN gains, but not
+            # the final norm) scales as base_depth/n_layer, matching the reduced residual
+            # branch magnitude at deeper models
+            if self.config.depth_scaling and (role in {
                 'attn_qkv', 'attn_proj',
                 'expert_up', 'expert_down',
                 'mlp_up', 'mlp_down',
                 'router',
-            }:
+            } or (role == 'norm' and name.startswith('transformer.h.'))):
                 eps_s *= self.config.base_depth / self.config.n_layer
             group_eps = eps * eps_s
             # weight decay for all tensors, but we correct for the learning rate scaling so that

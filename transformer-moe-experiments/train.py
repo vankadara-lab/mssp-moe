@@ -186,6 +186,8 @@ monitor_modules_regex = '|'.join([
 ])
 reference_model = False
 hagg_decomposition = False  # 4-way decomp of the aggregated MoE output h^agg at every eval; requires monitor=True and reference_model=True
+expert_specialization = False  # expert diversity at every eval (weights and outputs); needs neither monitor nor reference_model
+spec_max_chunks = 8  # micro-batch chunks of the fixed batch used for the expert diversity output metric
 
 # system
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -441,6 +443,10 @@ _hagg_batches = None
 if hagg_decomposition:
     assert monitor and reference_model, "hagg_decomposition requires monitor=True and reference_model=True"
     from expert_decomposition import compute_hagg_decomposition
+if expert_specialization:
+    from expert_specialization import compute_expert_specialization
+# the fixed held-out batch is shared by the h^agg decomposition and the expert diversity metric
+if hagg_decomposition or expert_specialization:
     _hagg_loader = DataLoader(os.path.join(data_dir, 'val.bin'), micro_batch_size, sequence_length,
                               rank=0, world_size=1, seed=data_seed + 2)
     # Fixed eval batch of (gradient_accumulation_steps * micro_batch_size) sequences,
@@ -450,7 +456,7 @@ if hagg_decomposition:
     _hagg_batches = [to_device(*_hagg_loader.next_batch())
                      for _ in range(gradient_accumulation_steps)]
     _hagg_total_tokens = gradient_accumulation_steps * micro_batch_size * sequence_length
-    print(f"h^agg decomposition: pre-loaded fixed coord-check batch "
+    print(f"pre-loaded fixed coord-check batch "
           f"({gradient_accumulation_steps} x {micro_batch_size} x {sequence_length} "
           f"= {_hagg_total_tokens:,} tokens, seed={data_seed + 2})")
 
@@ -565,6 +571,22 @@ while True:
                     decomp_log[f"decomp/layer_{i}/{k}"] = v
             if wandb_log and decomp_log:
                 wandb.log(decomp_log, step=step)
+        if expert_specialization and _hagg_batches is not None:
+            # no_monitor guards against the module monitor's activation hooks; it is a
+            # no-op when monitor is off (the metric needs neither monitor nor a reference).
+            spec_cm = training_monitor.no_monitor() if monitor else nullcontext()
+            with spec_cm:
+                spec = compute_expert_specialization(
+                    raw_model, _hagg_batches, max_chunks=spec_max_chunks)
+            spec_log = {}
+            for i, d in enumerate(spec):
+                for k, v in d.items():
+                    spec_log[f"specialization/layer_{i}/{k}"] = v
+            if spec:  # mean over MoE layers, per metric
+                for k in spec[0]:
+                    spec_log[f"specialization/mean/{k}"] = sum(d[k] for d in spec) / len(spec)
+            if wandb_log and spec_log:
+                wandb.log(spec_log, step=step)
         if val_loss < best_val_loss or always_save_checkpoint:
             best_val_loss = val_loss
             if step > 0:

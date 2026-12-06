@@ -33,6 +33,15 @@ All configs use 8 layers, `n_head = n_embd / 64`, sequence length 1024, 524 288 
 at width 256 and transfer unchanged to larger widths. For 10B tokens, use `--max_steps=19073` and half the
 config learning rate.
 
+[`config/dense`](config/dense) holds the dense muP baseline (`mup_dense`, widths 256 to 4096).
+
+**Standard scaling baseline.** Run the muP configs with `--scaling=standard` and every `*_lr_mult`,
+`*_init_mult` and `attn_forward_mult` set to 1, and tune the learning rate separately at every width.
+
+**Depth.** `--depth_scaling=True` multiplies every residual branch by `base_depth / n_layer` (CompleteP) and
+scales the Adam ε of all tensors inside the blocks and the auxiliary and z losses by the same factor, so the
+learning rate and multipliers tuned at `base_depth = 8` layers transfer to other depths.
+
 ## Load balancing
 
 | method | flags |
@@ -55,6 +64,13 @@ rate schedule, independent of the learning rate and the width.
 decomposes the aggregated output of every MoE layer into its initialization, init-propagating,
 effective-init and effective-propagating terms at every evaluation, logged to wandb as
 `decomp/layer_<i>/{base,propagating,effective,cross}`.
+`--expert_specialization=True` logs the diversity of the experts' weights and outputs at every evaluation
+(`specialization/...`), for example to compare tied (MSSP) with independent (muP) expert initialization.
+
+The extremely sparse path with fixed K uses the many-large-experts MSSP configs with `--top_k=4
+--router_init_mult=0`. Its Muon coordinate check uses `--optimizer_type=muon`, learning rate
+10^(-13/9) ≈ 0.036 for `learning_rate` and `muon_lr`, and `--weight_decay=1.29e-3
+--weight_decay_mode=independent`.
 
 ## Files
 
@@ -70,6 +86,7 @@ effective-init and effective-propagating terms at every evaluation, logged to wa
 | `scaling.py` | scaling classes (initialization, learning rates, Adam ε per tensor role) and `classify_parameter` |
 | `muon.py` | Muon with AdamW for the remaining parameters |
 | `expert_decomposition.py` | decomposition of the aggregated MoE output |
+| `expert_specialization.py` | expert diversity of weights and outputs |
 | `configurator.py` | exec's a config file, then applies `--key=value` overrides |
 
 ### LLM experiment plots (WandB)
