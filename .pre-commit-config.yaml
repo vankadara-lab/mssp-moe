@@ -1,0 +1,10 @@
+# Blocks commits that contain API keys, tokens, private keys, etc.
+# One-time setup per person, per repo:
+#   pip install pre-commit      (or: brew install pre-commit)
+#   pre-commit install
+#   pre-commit autoupdate       (bumps gitleaks to the newest release)
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.2
+    hooks:
+      - id: gitleaks

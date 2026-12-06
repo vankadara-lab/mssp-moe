@@ -1,0 +1,24 @@
+# Scans every push and pull request for leaked keys and fails the check if it finds one.
+# Uses the gitleaks CLI directly (the official gitleaks-action needs a license for org accounts).
+name: gitleaks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history, so keys in older commits are caught too
+
+      - name: Run gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 \
+            git /repo --redact --verbose
