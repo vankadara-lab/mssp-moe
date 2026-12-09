@@ -152,7 +152,7 @@ def get_figure_title(config_name, results_dir=None):
     if 'sparse' in config_name and 'sqrtN' not in config_name:
         rinit = _router_init_from_configs(results_dir)
         if rinit is None:
-            rinit = 'zero' if config_name.endswith('ours2') else ''
+            rinit = 'zero' if config_name.endswith('sparse_allscaling_ours') else ''
         rinit_label = {'zero': 'router zero init', 'sp': 'router 1/\u221aN init'}.get(rinit, '')
         parts = ['MSSP Allscaling Sparse', 'fixed K'] + ([rinit_label] if rinit_label else [])
         optimizer = get_optimizer_from_config(config_name)

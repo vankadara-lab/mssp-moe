@@ -49,7 +49,7 @@ Both paths divide the routing weights by K automatically. Many large experts wit
 (tied experts, standard router init):
 ```bash
 python run_full_coordinate_check.py \
-  --configs mup_adam_sparse_allscaling_ours2 --optimizer adam \
+  --configs mup_adam_sparse_allscaling_ours --optimizer adam \
   --share_expert_weights_in --share_expert_weights_out \
   --routing_mode topk --topk 4 --router_init sp --last_layer_init zero \
   --widths_allscaling 256 512 1024 2048 \
@@ -114,7 +114,7 @@ and activation RMS being width independent is a necessary but not sufficient con
 | Fixed-E | `fixed_E_*` | N (scales) | 8 (fixed) |
 | Bottleneck | `*_bottleneck_*` | 16 (fixed) | N/16 (scales) |
 | All-Scaling | `*_allscaling_*` | N (scales) | N/16 (scales) |
-| Sparse, fixed K | `mup_adam_sparse_allscaling_ours2` | N (scales) | N/16 (scales), K fixed |
+| Sparse, fixed K | `mup_adam_sparse_allscaling_ours` | N (scales) | N/16 (scales), K fixed |
 | Sparse, √N | `mup_adam_sparse_allscaling_mssp_sqrtN` | 16 √(N/256) | 16 √(N/256), K = M |
 
 ## Key parameters

@@ -274,7 +274,7 @@ class MuPJiangAdamAllScalingConfig(AllScalingBase):
         return 1.0
 
 
-class MSSPAdamSparseAllScalingConfig2(AllScalingBase):
+class MSSPAdamSparseAllScalingConfig(AllScalingBase):
     """MSSP (Adam) for many large experts with fixed K: M, N, N_expert scale
     proportionally while K stays fixed, with 1/K aggregation.
 
@@ -588,7 +588,7 @@ CONFIGS = {
     'mup_adam_globaleps_allscaling_multfree': MuPAdamAllScalingGlobalEpsConfig('mup_adam_globaleps_allscaling_multfree'), # Adam second baseline
 
     # Sparse scaling paths (K fixed, and K = N_e = M ~ sqrt(N)), both with 1/K aggregation
-    'mup_adam_sparse_allscaling_ours2': MSSPAdamSparseAllScalingConfig2('mup_adam_sparse_allscaling_ours2'),
+    'mup_adam_sparse_allscaling_ours': MSSPAdamSparseAllScalingConfig('mup_adam_sparse_allscaling_ours'),
     'mup_adam_sparse_allscaling_mssp_sqrtN': MSSPAdamSparseSqrtNConfig('mup_adam_sparse_allscaling_mssp_sqrtN'),
 }
 
